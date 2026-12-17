@@ -6,6 +6,8 @@ There is **no chess engine, no search, no opening book, no tablebase, no move hi
 
 The app is also the harness: it records every prompt, attempt, tool call, validation response, latency and token count, computes per-agent metrics, persists completed runs to IndexedDB, exports them, and runs round-robin tournaments.
 
+**Live demo:** https://d4rkninja.github.io/Gambit-Ledger/ — open it, add your own API key in Configure (keys stay in this tab's memory only), and run a match.
+
 ## Stack
 
 | Layer | Technology |
