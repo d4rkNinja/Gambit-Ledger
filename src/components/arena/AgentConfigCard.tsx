@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { AgentConfigDialog } from '@/components/arena/AgentConfigDialog';
 import { AgentColorDot } from '@/components/common/AgentColorDot';
 import { Button } from '@/components/ui/button';
-import { cn, hostSummary } from '@/lib/utils';
+import { cn, formatDuration, formatTokenCount, hostSummary } from '@/lib/utils';
 import { useBenchmarkStore } from '@/store/benchmarkStore';
 import type { AgentColor } from '@/types';
 
@@ -17,7 +17,10 @@ export function AgentConfigCard({ color }: { color: AgentColor }) {
 
   const metaParts = [
     agent.reasoningEffort,
-    agent.requestTimeoutMs ? `${agent.requestTimeoutMs}ms` : null,
+    agent.requestTimeoutMs ? `timeout ${formatDuration(agent.requestTimeoutMs)}` : null,
+    agent.contextWindowTokens != null
+      ? `ctx ${formatTokenCount(agent.contextWindowTokens)}`
+      : null,
     agent.maxRequestRetries != null ? `retries ${agent.maxRequestRetries}` : null,
   ].filter((part): part is string => Boolean(part));
 

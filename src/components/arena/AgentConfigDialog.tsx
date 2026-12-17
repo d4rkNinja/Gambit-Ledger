@@ -14,7 +14,15 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { DEFAULT_MAX_REQUEST_RETRIES, MAX_REQUEST_RETRIES_LIMIT } from '@/lib/agents';
+import { ContextWindowField } from '@/components/common/ContextWindowField';
+import { RetryOptionsField } from '@/components/common/RetryOptionsField';
+import {
+  DEFAULT_MAX_REQUEST_RETRIES,
+  MAX_OUTPUT_TOKENS_LIMIT,
+  MAX_REQUEST_RETRIES_LIMIT,
+  MAX_REQUEST_TIMEOUT_MS,
+  MIN_REQUEST_TIMEOUT_MS,
+} from '@/lib/agents';
 import type { ConnectionProbeResult } from '@/lib/agentRuntime';
 import { REASONING_EFFORTS } from '@/lib/constants';
 import { hostSummary } from '@/lib/utils';
@@ -50,8 +58,12 @@ export function AgentConfigDialog({
     requestTimeoutMs: agent.requestTimeoutMs,
     maxIllegalAttempts: agent.maxIllegalAttempts,
     temperature: agent.temperature,
+    contextWindowTokens: agent.contextWindowTokens ?? null,
     maxRequestRetries: agent.maxRequestRetries ?? DEFAULT_MAX_REQUEST_RETRIES,
     retryBackoffMs: agent.retryBackoffMs ?? 800,
+    retryOnApiError: agent.retryOnApiError ?? true,
+    retryOnTimeout: agent.retryOnTimeout ?? true,
+    retryOnMaxTurns: agent.retryOnMaxTurns ?? true,
     inputPricePerMillion: agent.inputPricePerMillion,
     outputPricePerMillion: agent.outputPricePerMillion,
     cachedInputPricePerMillion: agent.cachedInputPricePerMillion,
@@ -72,6 +84,10 @@ export function AgentConfigDialog({
       requestTimeoutMs: agent.requestTimeoutMs,
       maxIllegalAttempts: agent.maxIllegalAttempts,
       temperature: agent.temperature,
+      contextWindowTokens: agent.contextWindowTokens ?? null,
+      retryOnApiError: agent.retryOnApiError ?? true,
+      retryOnTimeout: agent.retryOnTimeout ?? true,
+      retryOnMaxTurns: agent.retryOnMaxTurns ?? true,
       maxRequestRetries: agent.maxRequestRetries ?? DEFAULT_MAX_REQUEST_RETRIES,
       retryBackoffMs: agent.retryBackoffMs ?? 800,
       inputPricePerMillion: agent.inputPricePerMillion,
@@ -240,6 +256,7 @@ export function AgentConfigDialog({
                   id={`${prefix}-max-tokens`}
                   type="number"
                   min={64}
+                  max={MAX_OUTPUT_TOKENS_LIMIT}
                   value={draft.maxOutputTokens}
                   onChange={(event) =>
                     patch({ maxOutputTokens: numberValue(event.target.value) ?? 0 })
@@ -252,14 +269,24 @@ export function AgentConfigDialog({
                 <Input
                   id={`${prefix}-timeout`}
                   type="number"
-                  min={1000}
+                  min={MIN_REQUEST_TIMEOUT_MS}
+                  max={MAX_REQUEST_TIMEOUT_MS}
                   step={1000}
                   value={draft.requestTimeoutMs}
                   onChange={(event) =>
                     patch({ requestTimeoutMs: numberValue(event.target.value) ?? 0 })
                   }
                 />
+                <p className="text-micro leading-snug text-muted-foreground">
+                  Minimum and default 600000 (10 minutes); up to 3600000 (60 minutes).
+                </p>
               </div>
+
+              <ContextWindowField
+                idPrefix={prefix}
+                value={draft.contextWindowTokens}
+                onChange={(contextWindowTokens) => patch({ contextWindowTokens })}
+              />
 
               <div className="grid min-w-0 gap-1">
                 <Label htmlFor={`${prefix}-attempts`}>Max attempts</Label>
@@ -303,6 +330,8 @@ export function AgentConfigDialog({
                   }
                 />
               </div>
+
+              <RetryOptionsField idPrefix={prefix} value={draft} onChange={patch} />
             </div>
 
             <div className="flex items-center gap-2">

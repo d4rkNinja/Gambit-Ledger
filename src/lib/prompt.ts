@@ -158,6 +158,7 @@ Position metadata:
 
 Complete chronological board history ({{historyLength}} positions, initial position first):
 {{stateHistory}}
+{{historyNote}}
 
 Complete accepted move history (SAN):
 {{moveHistory}}
@@ -178,6 +179,12 @@ export function buildSystemPrompt(color: AgentColor, context: AgentTurnContext):
     .replace('{{fen}}', context.currentState.fen)
     .replace('{{historyLength}}', String(context.stateHistory.length))
     .replace('{{stateHistory}}', JSON.stringify(context.stateHistory, null, 2))
+    .replace(
+      '{{historyNote}}',
+      context.historyTrimmed && (context.trimmedPositionCount ?? 0) > 0
+        ? `\nNote: the first ${context.trimmedPositionCount} position(s) were omitted to fit your context window; the position above is the most recent one.`
+        : '',
+    )
     .replace('{{moveHistory}}', context.moveHistory.length ? JSON.stringify(context.moveHistory) : '[]');
 }
 

@@ -1,3 +1,4 @@
+import { CONTEXT_RESERVE_FRACTION, resolveRetryOptions } from '@/lib/agents';
 import { ChessSession, parseFen } from '@/lib/chess';
 import { addUsage, computeAgentMetrics, EMPTY_USAGE, normalizeUsage } from '@/lib/metrics';
 import { buildSystemPrompt, buildTurnPrompt, moveFeedback } from '@/lib/prompt';
@@ -13,6 +14,7 @@ import {
   type AgentMetrics,
   type AgentTurnContext,
   type BenchmarkOutcome,
+  type ChessState,
   type BenchmarkRecord,
   type BenchmarkSnapshot,
   type EngineConfig,
@@ -84,6 +86,40 @@ export function parseMoveInput(input: unknown): MoveToolInput | null {
 function agentSnapshot(config: AgentConfig) {
   const { apiKey: _apiKey, ...snapshot } = config;
   return snapshot;
+}
+
+/**
+ * Rough token estimate (~4 chars/token). Estimation only needs to be
+ * conservative enough to keep prompts inside the configured window.
+ */
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+/**
+ * Fit the position history into an agent's context window. Returns the
+ * full history when no window is configured or everything fits; otherwise
+ * keeps the most recent positions (always including the current one,
+ * last) within 85% of the window, reserving the rest for instructions,
+ * the turn prompt, and the model's reply.
+ */
+export function fitStateHistory(
+  stateHistory: ChessState[],
+  contextWindowTokens: number | null | undefined,
+): { stateHistory: ChessState[]; trimmedCount: number } {
+  if (stateHistory.length <= 1 || contextWindowTokens == null || contextWindowTokens <= 0) {
+    return { stateHistory, trimmedCount: 0 };
+  }
+  const budget = Math.floor(contextWindowTokens * (1 - CONTEXT_RESERVE_FRACTION));
+  const sizes = stateHistory.map((state) => estimateTokens(JSON.stringify(state)));
+  let total = sizes.reduce((sum, size) => sum + size, 0);
+  if (total <= budget) return { stateHistory, trimmedCount: 0 };
+  let start = 0;
+  while (start < stateHistory.length - 1 && total > budget) {
+    total -= sizes[start];
+    start += 1;
+  }
+  return { stateHistory: stateHistory.slice(start), trimmedCount: start };
 }
 
 function settleWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -343,15 +379,29 @@ export class BenchmarkEngine {
     const color = this.session.turn;
     const config = this.config.agents[color];
     const turnId = uid('turn');
+    const fitted = fitStateHistory(this.session.stateHistory, config.contextWindowTokens);
     const context: AgentTurnContext = {
       gameId: this.config.benchmarkId,
       turnId,
       runSignature: this.runSignature,
       assignedColor: color,
       currentState: this.session.state,
-      stateHistory: [...this.session.stateHistory],
+      stateHistory: [...fitted.stateHistory],
       moveHistory: [...this.session.moveHistory],
+      historyTrimmed: fitted.trimmedCount > 0,
+      trimmedPositionCount: fitted.trimmedCount,
     };
+    if (fitted.trimmedCount > 0) {
+      this.addLog(
+        color,
+        'system',
+        'Context window fitting',
+        `History trimmed by ${fitted.trimmedCount} position(s) to fit the ${config.contextWindowTokens?.toLocaleString()} token window (est. ~${estimateTokens(JSON.stringify(fitted.stateHistory))} tokens kept).`,
+        null,
+        null,
+        turnId,
+      );
+    }
     const systemPrompt = buildSystemPrompt(color, context);
     const turn: TurnRecord = {
       id: turnId,
@@ -565,9 +615,48 @@ export class BenchmarkEngine {
 
       const failure = attempt.failureKind ?? 'unknown';
       lastFailure = failure;
+      const retryOptions = resolveRetryOptions(config);
+      const retryFailure = (
+        detail: string,
+        enabled: boolean,
+        disabledReason: TerminationReason,
+        disabledDetail: string,
+      ): 'retry' | 'forfeit' => {
+        if (enabled) {
+          turn.error = detail;
+          this.addLog(
+            color,
+            'error',
+            `Attempt ${attemptNumber} failed`,
+            `${detail} Retrying (${attemptNumber}/${config.maxIllegalAttempts}).`,
+            attempt.durationMs,
+            attempt.usage.totalTokens,
+            turnId,
+            attemptNumber,
+          );
+          feedback = moveFeedback(attemptNumber, attempt.parsedArguments, {
+            valid: false,
+            message: detail,
+          });
+          this.emit();
+          return 'retry';
+        }
+        this.failTurn(turn, failure as TurnAttempt['failureKind'], detail);
+        this.finalize(this.forfeit(color, disabledReason, disabledDetail));
+        return 'forfeit';
+      };
+
       if (failure === 'timeout') {
-        this.failTurn(turn, 'timeout', 'The model request exceeded the configured timeout.');
-        this.finalize(this.forfeit(color, 'model-timeout', 'The model request timed out.'));
+        const detail = 'The model request exceeded the configured timeout.';
+        const verdict = retryFailure(detail, retryOptions.retryOnTimeout, 'model-timeout', detail);
+        if (verdict === 'retry') continue;
+        return;
+      }
+      if (failure === 'max-turns') {
+        const detail =
+          attempt.error ?? 'The model exceeded the turn limit without submitting a move.';
+        const verdict = retryFailure(detail, retryOptions.retryOnMaxTurns, 'api-failure', detail);
+        if (verdict === 'retry') continue;
         return;
       }
       if (failure === 'context-overflow') {
@@ -578,34 +667,19 @@ export class BenchmarkEngine {
         return;
       }
       if (failure === 'api-error' || failure === 'network') {
-        // Transient provider failure (incl. the SDK turn limit): retry the
-        // turn as a fresh attempt instead of forfeiting the game on the
-        // first failure. The runtime already re-sends the same request up
-        // to maxRequestRetries times inside one attempt; the engine adds
-        // up to maxIllegalAttempts fresh attempts on top. Only forfeit
-        // once every attempt is exhausted (handled after this loop).
+        // Transient provider failure: (optionally) retry the turn as a
+        // fresh attempt instead of forfeiting on the first failure. The
+        // runtime already re-sends the same request up to
+        // maxRequestRetries times inside one attempt; the engine adds up
+        // to maxIllegalAttempts fresh attempts on top.
         const detail =
           attempt.error ??
           (failure === 'network'
             ? 'Network request to the model provider failed after retries.'
             : 'The model API request failed.');
-        turn.error = detail;
-        this.addLog(
-          color,
-          'error',
-          `Attempt ${attemptNumber} failed`,
-          `${detail} Retrying (${attemptNumber}/${config.maxIllegalAttempts}).`,
-          attempt.durationMs,
-          attempt.usage.totalTokens,
-          turnId,
-          attemptNumber,
-        );
-        feedback = moveFeedback(attemptNumber, attempt.parsedArguments, {
-          valid: false,
-          message: detail,
-        });
-        this.emit();
-        continue;
+        const verdict = retryFailure(detail, retryOptions.retryOnApiError, 'api-failure', detail);
+        if (verdict === 'retry') continue;
+        return;
       }
 
       const response: MoveToolResponse =
@@ -626,11 +700,13 @@ export class BenchmarkEngine {
     const reason: TerminationReason =
       lastFailure === 'missing-tool-call'
         ? 'missing-tool-call'
-        : lastFailure === 'context-overflow'
-          ? 'context-window-exhausted'
-          : lastFailure === 'api-error' || lastFailure === 'network'
-            ? 'api-failure'
-            : 'illegal-attempt-limit';
+        : lastFailure === 'timeout'
+          ? 'model-timeout'
+          : lastFailure === 'context-overflow'
+            ? 'context-window-exhausted'
+            : lastFailure === 'api-error' || lastFailure === 'network' || lastFailure === 'max-turns'
+              ? 'api-failure'
+              : 'illegal-attempt-limit';
     this.failTurn(turn, lastFailure ?? 'unknown', 'Maximum attempts exhausted.');
     this.finalize(
       this.forfeit(

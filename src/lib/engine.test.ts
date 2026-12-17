@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { BenchmarkEngine, parseMoveInput } from '@/lib/engine';
+import { BenchmarkEngine, estimateTokens, fitStateHistory, parseMoveInput } from '@/lib/engine';
 import { START_FEN } from '@/lib/chess';
-import type { BenchmarkSettings, BenchmarkSnapshot, MoveToolResponse } from '@/types';
+import type { BenchmarkSettings, BenchmarkSnapshot, ChessState, MoveToolResponse } from '@/types';
 import {
   createScriptedExecutorFactory,
   type ExecutorEntry,
   type ScriptStep,
 } from '@/test/fakeExecutor';
-import { makeAgentConfig, waitFor } from '@/test/fixtures';
+import { makeAgentConfig, makeChessState, waitFor } from '@/test/fixtures';
 
 interface EngineHarness {
   engine: BenchmarkEngine;
@@ -128,15 +128,27 @@ describe('BenchmarkEngine lifecycle', () => {
     });
   });
 
-  it('forfeits on a request timeout', async () => {
-    const harness = makeEngine([{ kind: 'hang' }], {
+  it('forfeits on a request timeout only after exhausting retries', async () => {
+    const harness = makeEngine([{ kind: 'hang' }, { kind: 'hang' }], {
       settings: { maxPly: 10 },
       white: { requestTimeoutMs: 25, maxIllegalAttempts: 2 },
     });
     await runToCompletion(harness);
     const snapshot = harness.engine.getSnapshot();
     expect(snapshot.outcome).toMatchObject({ result: 'forfeit', reason: 'model-timeout' });
+    expect(snapshot.turns[0].attempts).toHaveLength(2);
     expect(snapshot.turns[0].attempts[0].failureKind).toBe('timeout');
+  });
+
+  it('forfeits immediately on timeout when retryOnTimeout is off', async () => {
+    const harness = makeEngine([{ kind: 'hang' }], {
+      settings: { maxPly: 10 },
+      white: { requestTimeoutMs: 25, maxIllegalAttempts: 7, retryOnTimeout: false },
+    });
+    await runToCompletion(harness);
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.outcome).toMatchObject({ result: 'forfeit', reason: 'model-timeout' });
+    expect(snapshot.turns[0].attempts).toHaveLength(1);
   });
 
   it('retries the turn after an API failure instead of forfeiting', async () => {
@@ -172,6 +184,44 @@ describe('BenchmarkEngine lifecycle', () => {
     expect(snapshot.turns[0].attempts).toHaveLength(7);
     expect(snapshot.turns[0].attempts.at(-1)?.error).toContain('upstream exploded');
     expect(snapshot.turns[0].error).toBe('Maximum attempts exhausted.');
+  });
+
+  it('forfeits on the first API failure when retryOnApiError is off', async () => {
+    const harness = makeEngine(
+      [{ kind: 'error', error: 'api-error', message: 'upstream exploded' }],
+      { settings: { maxPly: 10 }, white: { maxIllegalAttempts: 7, retryOnApiError: false } },
+    );
+    await runToCompletion(harness);
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.outcome).toMatchObject({ result: 'forfeit', reason: 'api-failure' });
+    expect(snapshot.turns[0].attempts).toHaveLength(1);
+    expect(snapshot.turns[0].error).toContain('upstream exploded');
+  });
+
+  it('retries after a max-turns failure, then accepts the move', async () => {
+    const harness = makeEngine(
+      [
+        { kind: 'error', error: 'max-turns', message: 'Max turns (7) exceeded' },
+        { kind: 'tool', input: { from: 'e2', to: 'e4' } },
+      ],
+      { settings: { maxPly: 1 } },
+    );
+    await runToCompletion(harness);
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.moves).toHaveLength(1);
+    expect(snapshot.turns[0].attempts).toHaveLength(2);
+    expect(snapshot.turns[0].attempts[0].failureKind).toBe('max-turns');
+  });
+
+  it('forfeits on the first max-turns failure when retryOnMaxTurns is off', async () => {
+    const harness = makeEngine(
+      [{ kind: 'error', error: 'max-turns', message: 'Max turns (7) exceeded' }],
+      { settings: { maxPly: 10 }, white: { maxIllegalAttempts: 7, retryOnMaxTurns: false } },
+    );
+    await runToCompletion(harness);
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.outcome).toMatchObject({ result: 'forfeit', reason: 'api-failure' });
+    expect(snapshot.turns[0].attempts).toHaveLength(1);
   });
 
   it('forfeits on context overflow', async () => {
@@ -309,6 +359,82 @@ describe('BenchmarkEngine lifecycle', () => {
     expect(snapshot.agents.white).not.toHaveProperty('apiKey');
     expect(snapshot.record?.agents.white).not.toHaveProperty('apiKey');
     expect(JSON.stringify(snapshot.record)).not.toContain('sk-test-api-key');
+  });
+});
+
+describe('fitStateHistory', () => {
+  function historyOf(length: number): ChessState[] {
+    return Array.from({ length }, (_, ply) => makeChessState({ ply }));
+  }
+
+  it('estimates tokens at roughly 4 chars per token', () => {
+    expect(estimateTokens('12345678')).toBe(2);
+    expect(estimateTokens('')).toBe(0);
+  });
+
+  it('keeps everything when no window is configured', () => {
+    const history = historyOf(12);
+    expect(fitStateHistory(history, null)).toEqual({ stateHistory: history, trimmedCount: 0 });
+    expect(fitStateHistory(history, undefined)).toEqual({
+      stateHistory: history,
+      trimmedCount: 0,
+    });
+  });
+
+  it('keeps everything when the history fits the window', () => {
+    const history = historyOf(3);
+    expect(fitStateHistory(history, 4_000_000).trimmedCount).toBe(0);
+  });
+
+  it('trims oldest positions first and always keeps the current one last', () => {
+    const history = historyOf(20);
+    const fitted = fitStateHistory(history, 200);
+    expect(fitted.trimmedCount).toBeGreaterThan(0);
+    expect(fitted.stateHistory.length).toBe(20 - fitted.trimmedCount);
+    expect(fitted.stateHistory.at(-1)?.ply).toBe(19);
+    expect(fitted.stateHistory[0].ply).toBe(fitted.trimmedCount);
+  });
+});
+
+describe('context fitting in a live turn', () => {
+  it('hands a trimmed history to a small-window agent and notes it in the prompt', async () => {
+    const harness = makeEngine(
+      [
+        { kind: 'tool', input: { from: 'e2', to: 'e4' } },
+        { kind: 'tool', input: { from: 'e7', to: 'e5' } },
+        { kind: 'tool', input: { from: 'g1', to: 'f3' } },
+        { kind: 'tool', input: { from: 'b8', to: 'c6' } },
+        { kind: 'tool', input: { from: 'f1', to: 'b5' } },
+        { kind: 'tool', input: { from: 'b5', to: 'a4' } },
+      ],
+      { settings: { maxPly: 10 }, black: { contextWindowTokens: 200 } },
+    );
+    await runToCompletion(harness);
+    const snapshot = harness.engine.getSnapshot();
+    const blackTurn = snapshot.turns.find((turn) => turn.color === 'black');
+    expect(blackTurn).toBeDefined();
+    expect(snapshot.stateHistory.length).toBeGreaterThan(blackTurn!.context.stateHistory.length);
+    expect(blackTurn!.context.historyTrimmed).toBe(true);
+    expect(blackTurn!.context.trimmedPositionCount).toBeGreaterThan(0);
+    expect(blackTurn!.context.stateHistory.at(-1)?.fen).toBe(
+      snapshot.stateHistory[blackTurn!.plyAtStart]?.fen,
+    );
+    expect(blackTurn!.systemPrompt).toContain('were omitted to fit your context window');
+    // White (no window configured) always receives the full history.
+    const whiteTurn = snapshot.turns.find((turn) => turn.color === 'white');
+    expect(whiteTurn!.context.historyTrimmed).toBe(false);
+  });
+
+  it('hands the full history to a large-window agent', async () => {
+    const harness = makeEngine([{ kind: 'tool', input: { from: 'e2', to: 'e4' } }], {
+      settings: { maxPly: 1 },
+      white: { contextWindowTokens: 4_000_000 },
+    });
+    await runToCompletion(harness);
+    const turn = harness.engine.getSnapshot().turns[0];
+    expect(turn.context.historyTrimmed).toBe(false);
+    expect(turn.context.stateHistory).toHaveLength(1);
+    expect(turn.systemPrompt).not.toContain('omitted to fit');
   });
 });
 

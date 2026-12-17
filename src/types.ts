@@ -28,6 +28,7 @@ export type AttemptFailureKind =
   | 'duplicate-tool-call'
   | 'missing-tool-call'
   | 'timeout'
+  | 'max-turns'
   | 'api-error'
   | 'network'
   | 'context-overflow'
@@ -70,11 +71,20 @@ export interface AgentConfig {
   apiKey: string;
   reasoningEffort: ReasoningEffort;
   maxOutputTokens: number;
+  /** Per-request timeout in ms. Default 600,000 (10 minutes). */
   requestTimeoutMs: number;
   maxIllegalAttempts: number;
   temperature: number | null;
+  /** Model context window in tokens; blank/null = unknown (no fitting). */
+  contextWindowTokens?: number | null;
   maxRequestRetries?: number;
   retryBackoffMs?: number;
+  /** Retry the turn (fresh attempt) after an api-error/network failure. Default on. */
+  retryOnApiError?: boolean;
+  /** Retry the turn after a request timeout. Default on. */
+  retryOnTimeout?: boolean;
+  /** Retry the turn when the model exceeds the SDK turn limit. Default on. */
+  retryOnMaxTurns?: boolean;
   inputPricePerMillion: number | null;
   outputPricePerMillion: number | null;
   cachedInputPricePerMillion: number | null;
@@ -90,8 +100,12 @@ export interface AgentSnapshot {
   requestTimeoutMs: number;
   maxIllegalAttempts: number;
   temperature: number | null;
+  contextWindowTokens?: number | null;
   maxRequestRetries?: number;
   retryBackoffMs?: number;
+  retryOnApiError?: boolean;
+  retryOnTimeout?: boolean;
+  retryOnMaxTurns?: boolean;
   inputPricePerMillion: number | null;
   outputPricePerMillion: number | null;
   cachedInputPricePerMillion: number | null;
@@ -148,8 +162,18 @@ export interface AgentTurnContext {
   runSignature: string;
   assignedColor: AgentColor;
   currentState: ChessState;
+  /**
+   * Positions handed to the model. Identical to the full game history
+   * unless the agent's context window is too small to hold it, in which
+   * case the engine trims the oldest positions (keeping the current one
+   * last) so the prompt fits the window.
+   */
   stateHistory: ChessState[];
   moveHistory: string[];
+  /** True when stateHistory was trimmed to fit the context window. */
+  historyTrimmed?: boolean;
+  /** Positions omitted from stateHistory by trimming (0 when untrimmed). */
+  trimmedPositionCount?: number;
 }
 
 export interface MoveToolInput {

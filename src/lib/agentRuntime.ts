@@ -311,11 +311,10 @@ function classifyError(error: unknown, signal: AbortSignal, secrets: string[] = 
   ) {
     return { kind: 'timeout', message: 'The model request timed out.' };
   }
-  if (/max turns \(\d+\) exceeded/i.test(message)) {
+  if (message.toLowerCase().includes('max turns') && message.toLowerCase().includes('exceeded')) {
     return {
-      kind: 'api-error',
-      // The engine counts this as a failed attempt and retries the turn
-      // (up to maxIllegalAttempts times) instead of forfeiting the game.
+      // Dedicated kind so the engine can apply the retryOnMaxTurns option.
+      kind: 'max-turns',
       message: `Model exceeded the turn limit (${AGENT_MAX_TURNS}) without submitting a move: ${safeMessage}`,
       status: null,
     };

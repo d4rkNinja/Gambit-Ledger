@@ -13,7 +13,16 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { validateAgentConfig } from '@/lib/agents';
+import { ContextWindowField } from '@/components/common/ContextWindowField';
+import { RetryOptionsField } from '@/components/common/RetryOptionsField';
+import {
+  DEFAULT_MAX_REQUEST_RETRIES,
+  MAX_OUTPUT_TOKENS_LIMIT,
+  MAX_REQUEST_RETRIES_LIMIT,
+  MAX_REQUEST_TIMEOUT_MS,
+  MIN_REQUEST_TIMEOUT_MS,
+  validateAgentConfig,
+} from '@/lib/agents';
 import { REASONING_EFFORTS } from '@/lib/constants';
 import type { AgentConfig, ReasoningEffort } from '@/types';
 
@@ -179,6 +188,7 @@ export function EntrantDialog({
                 id="entrant-max-output"
                 type="number"
                 min={64}
+                max={MAX_OUTPUT_TOKENS_LIMIT}
                 value={draft.maxOutputTokens}
                 onChange={(event) => patch({ maxOutputTokens: numberValue(event.target.value) ?? 0 })}
               />
@@ -189,12 +199,39 @@ export function EntrantDialog({
               <Input
                 id="entrant-timeout"
                 type="number"
-                min={1000}
+                min={MIN_REQUEST_TIMEOUT_MS}
+                max={MAX_REQUEST_TIMEOUT_MS}
                 step={1000}
                 value={draft.requestTimeoutMs}
                 onChange={(event) => patch({ requestTimeoutMs: numberValue(event.target.value) ?? 0 })}
               />
+              <p className="text-micro leading-snug text-muted-foreground">
+                Minimum and default 600000 (10 minutes); up to 3600000 (60 minutes).
+              </p>
             </div>
+
+            <ContextWindowField
+              idPrefix="entrant"
+              value={draft.contextWindowTokens}
+              onChange={(contextWindowTokens) => patch({ contextWindowTokens })}
+            />
+
+            <div className="grid min-w-0 gap-1">
+              <Label htmlFor="entrant-max-retries">Request retries</Label>
+              <Input
+                id="entrant-max-retries"
+                type="number"
+                min={0}
+                max={MAX_REQUEST_RETRIES_LIMIT}
+                step={1}
+                value={draft.maxRequestRetries ?? DEFAULT_MAX_REQUEST_RETRIES}
+                onChange={(event) =>
+                  patch({ maxRequestRetries: numberValue(event.target.value) ?? 0 })
+                }
+              />
+            </div>
+
+            <RetryOptionsField idPrefix="entrant" value={draft} onChange={patch} />
 
             <div className="grid min-w-0 gap-1">
               <Label htmlFor="entrant-temperature">Temperature</Label>

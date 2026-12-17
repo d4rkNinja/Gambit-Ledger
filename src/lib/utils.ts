@@ -22,6 +22,20 @@ export function formatNumber(value: number | null | undefined, digits = 0): stri
   });
 }
 
+/** Compact token count: 950, 128K, 1.5M, 4M. */
+export function formatTokenCount(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return 'Unavailable';
+  if (value >= 1_000_000) {
+    const millions = value / 1_000_000;
+    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`;
+  }
+  if (value >= 1_000) {
+    const thousands = value / 1_000;
+    return `${Number.isInteger(thousands) ? thousands : thousands.toFixed(1)}K`;
+  }
+  return `${value}`;
+}
+
 export function formatPercent(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return 'Unavailable';
   return `${(value * 100).toFixed(1)}%`;
