@@ -1,0 +1,14 @@
+[
+  {
+    "file": "src/lib/export.ts",
+    "rule": "rule/raw-hex",
+    "reason": "Downloaded HTML report template is a string artifact, not product UI; its palette mirrors the tokens by copy. Coordinator follow-up: generate from tokens.ts.",
+    "expires": "next export.ts touch"
+  },
+  {
+    "file": "src/components/arena/ChessArenaPanel.tsx",
+    "rule": "rule/raw-rgba",
+    "reason": "King-in-check square highlight is board material (react-chessboard style prop), sibling to tokenised board colours in design/tokens.ts; alpha is intrinsic to the highlight.",
+    "expires": "when board material moves fully into tokens.ts"
+  }
+]

@@ -1,0 +1,21 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Local environment and secrets (API keys are entered in the UI memory only)
+.env
+.env.*
+!.env.example
+
+# Logs and OS/editor files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Design-system run scratch (verdicts and captures stay local)
+.design-system/
+
+# Headless browser profile used for captures
+%TEMP%/gambit-cdp-profile/
