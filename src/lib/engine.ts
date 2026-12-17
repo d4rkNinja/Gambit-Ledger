@@ -578,14 +578,34 @@ export class BenchmarkEngine {
         return;
       }
       if (failure === 'api-error' || failure === 'network') {
-        this.failTurn(turn, failure, attempt.error ?? 'The model API request failed.');
+        // Transient provider failure (incl. the SDK turn limit): retry the
+        // turn as a fresh attempt instead of forfeiting the game on the
+        // first failure. The runtime already re-sends the same request up
+        // to maxRequestRetries times inside one attempt; the engine adds
+        // up to maxIllegalAttempts fresh attempts on top. Only forfeit
+        // once every attempt is exhausted (handled after this loop).
         const detail =
           attempt.error ??
           (failure === 'network'
             ? 'Network request to the model provider failed after retries.'
             : 'The model API request failed.');
-        this.finalize(this.forfeit(color, 'api-failure', detail));
-        return;
+        turn.error = detail;
+        this.addLog(
+          color,
+          'error',
+          `Attempt ${attemptNumber} failed`,
+          `${detail} Retrying (${attemptNumber}/${config.maxIllegalAttempts}).`,
+          attempt.durationMs,
+          attempt.usage.totalTokens,
+          turnId,
+          attemptNumber,
+        );
+        feedback = moveFeedback(attemptNumber, attempt.parsedArguments, {
+          valid: false,
+          message: detail,
+        });
+        this.emit();
+        continue;
       }
 
       const response: MoveToolResponse =

@@ -2,8 +2,15 @@ import type { AgentColor, AgentConfig, AgentSnapshot } from '@/types';
 
 export const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 
-export const DEFAULT_MAX_REQUEST_RETRIES = 3;
+export const DEFAULT_MAX_REQUEST_RETRIES = 7;
 export const DEFAULT_RETRY_BACKOFF_MS = 800;
+
+/** Tool/illegal-move attempts per turn for fresh agent configs. */
+export const DEFAULT_MAX_ILLEGAL_ATTEMPTS = 7;
+
+/** Hard ceilings enforced in validation and at runtime. */
+export const MAX_REQUEST_RETRIES_LIMIT = 7;
+export const MAX_ILLEGAL_ATTEMPTS_LIMIT = 20;
 
 /**
  * Sampling temperature for fresh agent configs. Blank (null) lets the
@@ -24,7 +31,7 @@ export function createDefaultAgentConfig(color: AgentColor): AgentConfig {
     reasoningEffort: 'provider-default',
     maxOutputTokens: 4096,
     requestTimeoutMs: 120_000,
-    maxIllegalAttempts: 5,
+    maxIllegalAttempts: DEFAULT_MAX_ILLEGAL_ATTEMPTS,
     temperature: DEFAULT_TEMPERATURE,
     maxRequestRetries: DEFAULT_MAX_REQUEST_RETRIES,
     retryBackoffMs: DEFAULT_RETRY_BACKOFF_MS,
@@ -70,15 +77,15 @@ export function validateAgentConfig(config: AgentConfig): string[] {
   if (config.requestTimeoutMs < 1_000 || config.requestTimeoutMs > 600_000) {
     errors.push('Request timeout must be between 1,000 and 600,000 ms.');
   }
-  if (config.maxIllegalAttempts < 1 || config.maxIllegalAttempts > 20) {
-    errors.push('Max illegal attempts must be between 1 and 20.');
+  if (config.maxIllegalAttempts < 1 || config.maxIllegalAttempts > MAX_ILLEGAL_ATTEMPTS_LIMIT) {
+    errors.push(`Max illegal attempts must be between 1 and ${MAX_ILLEGAL_ATTEMPTS_LIMIT}.`);
   }
   if (config.temperature != null && (config.temperature < 0 || config.temperature > 2)) {
     errors.push('Temperature must be between 0 and 2, or blank for provider default.');
   }
   const retries = config.maxRequestRetries ?? DEFAULT_MAX_REQUEST_RETRIES;
-  if (!Number.isInteger(retries) || retries < 0 || retries > 5) {
-    errors.push('Request retries must be a whole number between 0 and 5.');
+  if (!Number.isInteger(retries) || retries < 0 || retries > MAX_REQUEST_RETRIES_LIMIT) {
+    errors.push(`Request retries must be a whole number between 0 and ${MAX_REQUEST_RETRIES_LIMIT}.`);
   }
   const backoff = config.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS;
   if (!Number.isFinite(backoff) || backoff < 0 || backoff > 30_000) {

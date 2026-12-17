@@ -8,7 +8,11 @@ import {
 } from '@openai/agents';
 import OpenAI from 'openai';
 import { z } from 'zod';
-import { modelRejectsTemperature } from '@/lib/agents';
+import {
+  DEFAULT_MAX_REQUEST_RETRIES,
+  MAX_REQUEST_RETRIES_LIMIT,
+  modelRejectsTemperature,
+} from '@/lib/agents';
 import { addUsage, EMPTY_USAGE } from '@/lib/metrics';
 import { redactSecrets } from '@/lib/utils';
 import type {
@@ -185,6 +189,22 @@ function extractModelData(rawResponses: Array<{ output?: unknown[] }>): {
 
 const RETRYABLE_STATUSES = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 
+/**
+ * Agents SDK turn budget for one attempt. The SDK fails the run with
+ * "Max turns (N) exceeded" when the model loops (e.g. re-calls the tool or
+ * keeps reasoning) instead of finishing. 7 gives the model up to 7 retries
+ * to recover before the engine counts a failed attempt; the engine still
+ * stops the turn after maxIllegalAttempts failed attempts.
+ */
+export const AGENT_MAX_TURNS = 7;
+
+/** Clamp a configured request-retry count into [0, MAX_REQUEST_RETRIES_LIMIT]. */
+export function resolveMaxRequestRetries(configured: number | undefined): number {
+  const value = Math.trunc(configured ?? DEFAULT_MAX_REQUEST_RETRIES);
+  if (!Number.isFinite(value)) return DEFAULT_MAX_REQUEST_RETRIES;
+  return Math.max(0, Math.min(MAX_REQUEST_RETRIES_LIMIT, value));
+}
+
 /** True when a classified failure is transient and worth re-sending the same request. */
 export function isRetryableExecutionError(error: ClassifiableError): boolean {
   if (error.kind === 'network') return true;
@@ -290,6 +310,15 @@ function classifyError(error: unknown, signal: AbortSignal, secrets: string[] = 
     /timed out|timeout/i.test(message)
   ) {
     return { kind: 'timeout', message: 'The model request timed out.' };
+  }
+  if (/max turns \(\d+\) exceeded/i.test(message)) {
+    return {
+      kind: 'api-error',
+      // The engine counts this as a failed attempt and retries the turn
+      // (up to maxIllegalAttempts times) instead of forfeiting the game.
+      message: `Model exceeded the turn limit (${AGENT_MAX_TURNS}) without submitting a move: ${safeMessage}`,
+      status: null,
+    };
   }
   if (/context_length_exceeded|maximum context length|context window|too many tokens/i.test(message)) {
     return {
@@ -424,7 +453,7 @@ export class OpenAIAgentExecutor implements AgentExecutor {
     // Retry loop: transient provider failures (rate limits, 5xx, network blips) re-send the
     // SAME conversation. Only safe before any tool call ran - once the tool handler executed,
     // the model may already hold a move decision, so failures surface to the engine instead.
-    const maxRetries = Math.max(0, Math.min(5, Math.trunc(config.maxRequestRetries ?? 3)));
+    const maxRetries = resolveMaxRequestRetries(config.maxRequestRetries);
     const backoffBase = Math.max(0, config.retryBackoffMs ?? 800);
     let aggregatedUsage: TokenUsage = { ...EMPTY_USAGE };
     let lastModelText: string[] = [];
@@ -432,7 +461,7 @@ export class OpenAIAgentExecutor implements AgentExecutor {
     for (let retryNumber = 0; ; retryNumber += 1) {
       try {
         const result = await run(agent, request.turnPrompt, {
-          maxTurns: 2,
+          maxTurns: AGENT_MAX_TURNS,
           signal: request.signal,
         });
         const extracted = extractModelData(result.rawResponses);

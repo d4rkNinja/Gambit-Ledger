@@ -196,7 +196,9 @@
   --popover-foreground: var(--paper-50-d);
   --primary: var(--paper-50-d);
   --primary-foreground: var(--ink-950);
-  --primary-hover: #d9d6cc;
+  /* Hover must stay LIGHT in dark mode: primary buttons are light chips with
+     dark text, so a dark hover made the label invisible (hover state only). */
+  --primary-hover: #ffffff;
   --secondary: var(--ink-800-d);
   --secondary-foreground: var(--paper-50-d);
   --muted: var(--ink-800-d);

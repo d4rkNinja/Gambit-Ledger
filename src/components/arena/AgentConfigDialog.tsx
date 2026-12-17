@@ -14,6 +14,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { DEFAULT_MAX_REQUEST_RETRIES, MAX_REQUEST_RETRIES_LIMIT } from '@/lib/agents';
 import type { ConnectionProbeResult } from '@/lib/agentRuntime';
 import { REASONING_EFFORTS } from '@/lib/constants';
 import { hostSummary } from '@/lib/utils';
@@ -49,7 +50,7 @@ export function AgentConfigDialog({
     requestTimeoutMs: agent.requestTimeoutMs,
     maxIllegalAttempts: agent.maxIllegalAttempts,
     temperature: agent.temperature,
-    maxRequestRetries: agent.maxRequestRetries ?? 3,
+    maxRequestRetries: agent.maxRequestRetries ?? DEFAULT_MAX_REQUEST_RETRIES,
     retryBackoffMs: agent.retryBackoffMs ?? 800,
     inputPricePerMillion: agent.inputPricePerMillion,
     outputPricePerMillion: agent.outputPricePerMillion,
@@ -71,7 +72,7 @@ export function AgentConfigDialog({
       requestTimeoutMs: agent.requestTimeoutMs,
       maxIllegalAttempts: agent.maxIllegalAttempts,
       temperature: agent.temperature,
-      maxRequestRetries: agent.maxRequestRetries ?? 3,
+      maxRequestRetries: agent.maxRequestRetries ?? DEFAULT_MAX_REQUEST_RETRIES,
       retryBackoffMs: agent.retryBackoffMs ?? 800,
       inputPricePerMillion: agent.inputPricePerMillion,
       outputPricePerMillion: agent.outputPricePerMillion,
@@ -280,9 +281,9 @@ export function AgentConfigDialog({
                   id={`${prefix}-max-retries`}
                   type="number"
                   min={0}
-                  max={5}
+                  max={MAX_REQUEST_RETRIES_LIMIT}
                   step={1}
-                  value={draft.maxRequestRetries ?? 3}
+                  value={draft.maxRequestRetries ?? DEFAULT_MAX_REQUEST_RETRIES}
                   onChange={(event) =>
                     patch({ maxRequestRetries: numberValue(event.target.value) ?? 0 })
                   }

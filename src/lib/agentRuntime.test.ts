@@ -1,5 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { isRetryableExecutionError, parseRetryAfterMs, retryDelayMs } from '@/lib/agentRuntime';
+import {
+  AGENT_MAX_TURNS,
+  isRetryableExecutionError,
+  parseRetryAfterMs,
+  resolveMaxRequestRetries,
+  retryDelayMs,
+} from '@/lib/agentRuntime';
+
+describe('retry limits', () => {
+  it('uses a 7-turn SDK budget so the model can recover before failing the attempt', () => {
+    expect(AGENT_MAX_TURNS).toBe(7);
+  });
+
+  it('defaults to 7 request retries and clamps into [0, 7]', () => {
+    expect(resolveMaxRequestRetries(undefined)).toBe(7);
+    expect(resolveMaxRequestRetries(7)).toBe(7);
+    expect(resolveMaxRequestRetries(0)).toBe(0);
+    expect(resolveMaxRequestRetries(3)).toBe(3);
+    expect(resolveMaxRequestRetries(99)).toBe(7);
+    expect(resolveMaxRequestRetries(-4)).toBe(0);
+    expect(resolveMaxRequestRetries(Number.NaN)).toBe(7);
+  });
+});
 
 // Contract notes: the implementation uses kind 'network' (retryable) and
 // kind 'api-error' + optional status (retryable only for the transient set);

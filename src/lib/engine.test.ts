@@ -139,14 +139,39 @@ describe('BenchmarkEngine lifecycle', () => {
     expect(snapshot.turns[0].attempts[0].failureKind).toBe('timeout');
   });
 
-  it('forfeits on an API failure', async () => {
-    const harness = makeEngine([{ kind: 'error', error: 'api-error', message: 'upstream exploded' }], {
-      settings: { maxPly: 10 },
-    });
+  it('retries the turn after an API failure instead of forfeiting', async () => {
+    const harness = makeEngine(
+      [
+        { kind: 'error', error: 'api-error', message: 'upstream exploded' },
+        { kind: 'tool', input: { from: 'e2', to: 'e4' } },
+      ],
+      { settings: { maxPly: 1 } },
+    );
+    await runToCompletion(harness);
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.moves).toHaveLength(1);
+    expect(snapshot.moves[0].san).toBe('e4');
+    expect(snapshot.turns[0].status).toBe('accepted');
+    expect(snapshot.turns[0].attempts).toHaveLength(2);
+    expect(snapshot.turns[0].attempts[0].failureKind).toBe('api-error');
+    expect(snapshot.turns[0].attempts[1].turnPrompt).toContain('upstream exploded');
+  });
+
+  it('forfeits on an API failure only after exhausting all attempts', async () => {
+    const harness = makeEngine(
+      Array.from({ length: 7 }, () => ({
+        kind: 'error' as const,
+        error: 'api-error' as const,
+        message: 'upstream exploded',
+      })),
+      { settings: { maxPly: 10 }, white: { maxIllegalAttempts: 7 } },
+    );
     await runToCompletion(harness);
     const snapshot = harness.engine.getSnapshot();
     expect(snapshot.outcome).toMatchObject({ result: 'forfeit', reason: 'api-failure' });
-    expect(snapshot.turns[0].error).toContain('upstream exploded');
+    expect(snapshot.turns[0].attempts).toHaveLength(7);
+    expect(snapshot.turns[0].attempts.at(-1)?.error).toContain('upstream exploded');
+    expect(snapshot.turns[0].error).toBe('Maximum attempts exhausted.');
   });
 
   it('forfeits on context overflow', async () => {
