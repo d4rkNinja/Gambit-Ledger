@@ -18,6 +18,16 @@ export interface ThemePalette {
   boardNotationLight: string;
   boardNotationDark: string;
   boardHighlight: string;
+  /**
+   * Replay-video film colours. The film is a fixed dark "screen" in both
+   * themes (like the board squares) so exported videos look identical
+   * regardless of the app theme at export time.
+   */
+  filmBg: string;
+  filmPaper: string;
+  filmInk: string;
+  filmAccent: string;
+  filmSuccess: string;
 }
 
 const LIGHT: ThemePalette = {
@@ -33,6 +43,11 @@ const LIGHT: ThemePalette = {
   boardNotationLight: '#f3f1eb',
   boardNotationDark: '#625f56',
   boardHighlight: 'rgba(232, 228, 217, 0.55)',
+  filmBg: '#1b1b19',
+  filmPaper: '#faf9f5',
+  filmInk: '#171715',
+  filmAccent: '#8e2f2f',
+  filmSuccess: '#7cb47c',
 };
 
 const DARK: ThemePalette = {
@@ -48,6 +63,11 @@ const DARK: ThemePalette = {
   boardNotationLight: '#f3f1eb',
   boardNotationDark: '#625f56',
   boardHighlight: 'rgba(237, 235, 227, 0.5)',
+  filmBg: '#1b1b19',
+  filmPaper: '#faf9f5',
+  filmInk: '#171715',
+  filmAccent: '#8e2f2f',
+  filmSuccess: '#7cb47c',
 };
 
 export function isDarkTheme(): boolean {
@@ -56,4 +76,15 @@ export function isDarkTheme(): boolean {
 
 export function themePalette(): ThemePalette {
   return isDarkTheme() ? DARK : LIGHT;
+}
+
+/** Alpha variant of a #rrggbb colour, or the raw value when unparseable. */
+export function withAlpha(hex: string, alpha: number): string {
+  const match = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!match) return hex;
+  const value = parseInt(match[1], 16);
+  const r = (value >> 16) & 0xff;
+  const g = (value >> 8) & 0xff;
+  const b = value & 0xff;
+  return `rgba(${r},${g},${b},${Math.min(1, Math.max(0, alpha))})`;
 }

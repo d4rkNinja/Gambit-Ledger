@@ -227,6 +227,10 @@ export function AgentConfigDialog({
                   placeholder="Provider default"
                   onChange={(event) => patch({ temperature: numberValue(event.target.value) })}
                 />
+                <p className="text-micro leading-snug text-muted-foreground">
+                  Higher = more varied moves between runs. Blank lets the provider
+                  pick (often near-deterministic, so games repeat the same opening).
+                </p>
               </div>
 
               <div className="grid min-w-0 gap-1">

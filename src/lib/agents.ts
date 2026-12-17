@@ -5,6 +5,15 @@ export const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_MAX_REQUEST_RETRIES = 3;
 export const DEFAULT_RETRY_BACKOFF_MS = 800;
 
+/**
+ * Sampling temperature for fresh agent configs. Blank (null) lets the
+ * provider pick, which for many chat models is near-deterministic — every
+ * run repeats the same opening line. 0.7 gives real move variety while
+ * staying coherent. OpenAI reasoning models (o-series / gpt-5) reject
+ * temperature entirely; the runtime skips it for those automatically.
+ */
+export const DEFAULT_TEMPERATURE = 0.7;
+
 export function createDefaultAgentConfig(color: AgentColor): AgentConfig {
   return {
     id: `${color}-agent`,
@@ -16,7 +25,7 @@ export function createDefaultAgentConfig(color: AgentColor): AgentConfig {
     maxOutputTokens: 4096,
     requestTimeoutMs: 120_000,
     maxIllegalAttempts: 5,
-    temperature: null,
+    temperature: DEFAULT_TEMPERATURE,
     maxRequestRetries: DEFAULT_MAX_REQUEST_RETRIES,
     retryBackoffMs: DEFAULT_RETRY_BACKOFF_MS,
     inputPricePerMillion: null,
@@ -83,6 +92,15 @@ export function validateAgentConfig(config: AgentConfig): string[] {
     if (value != null && (value < 0 || !Number.isFinite(value))) errors.push(`${label} must be zero or greater.`);
   }
   return errors;
+}
+
+/**
+ * OpenAI reasoning models (o1/o3/o4 class and the gpt-5 family) reject a
+ * temperature parameter at the API level. Detected by model name so a
+ * configured temperature is skipped instead of failing every request.
+ */
+export function modelRejectsTemperature(model: string): boolean {
+  return /(^|[/._-])(o[134])($|[/._-])|gpt-5/i.test(model);
 }
 
 export function selfPlayAgent(base: AgentConfig, color: AgentColor): AgentConfig {

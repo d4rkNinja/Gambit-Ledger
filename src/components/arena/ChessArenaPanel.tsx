@@ -4,10 +4,11 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Clapperboard,
   History,
   Radio,
 } from 'lucide-react';
-import { useMemo, type CSSProperties } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { Chessboard } from 'react-chessboard';
 import { AgentColorDot } from '@/components/common/AgentColorDot';
 import { EmptyState } from '@/components/common/EmptyState';
@@ -19,6 +20,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { themePalette } from '@/design/tokens';
 import { selfPlayAgent, toAgentSnapshot } from '@/lib/agents';
+import { ReplayVideoDialog, sourceFromGame } from '@/components/arena/ReplayVideoDialog';
 import { capturedPieces, ChessSession, parseFen, START_FEN } from '@/lib/chess';
 import { cn, formatDuration } from '@/lib/utils';
 import { useBenchmarkStore } from '@/store/benchmarkStore';
@@ -225,6 +227,27 @@ export function ChessArenaPanel() {
   }, [agents, replayRecord, settings.mode, snapshot]);
 
   const palette = themePalette();
+
+  // Replay-video entry point: available once the game has terminated
+  // (live outcome, or a saved record being reviewed).
+  const [videoOpen, setVideoOpen] = useState(false);
+  const videoSource = useMemo(() => {
+    const sourceMoves = replayRecord?.moves ?? snapshot?.moves;
+    const sourceHistory = replayRecord?.stateHistory ?? snapshot?.stateHistory;
+    const sourceOutcome = outcome;
+    const sourceAgents = replayRecord?.agents ?? snapshot?.agents;
+    if (!sourceMoves || !sourceHistory || !sourceAgents || !sourceOutcome) return null;
+    if (sourceHistory.length < 2 || sourceMoves.length === 0) return null;
+    return sourceFromGame({
+      stateHistory: sourceHistory,
+      moves: sourceMoves,
+      outcome: sourceOutcome,
+      whiteLabel: sourceAgents.white.label,
+      blackLabel: sourceAgents.black.label,
+      whiteModel: sourceAgents.white.model,
+      blackModel: sourceAgents.black.model,
+    });
+  }, [outcome, replayRecord, snapshot]);
   const squareStyles = useMemo(() => {
     const styles: Record<string, CSSProperties> = {};
     if (displayState.lastMove) {
@@ -364,6 +387,20 @@ export function ChessArenaPanel() {
       </div>
 
       <OutcomeBanner outcome={outcome} />
+
+      {videoSource ? (
+        <div className="flex items-center gap-2">
+          <Button type="button" size="sm" onClick={() => setVideoOpen(true)}>
+            <Clapperboard />
+            Watch replay video
+          </Button>
+          <span className="font-mono text-micro text-muted-foreground">
+            {videoSource.moves.length} plies · 500ms per move · downloadable
+          </span>
+        </div>
+      ) : null}
+
+      <ReplayVideoDialog source={videoSource} open={videoOpen} onOpenChange={setVideoOpen} />
 
       {snapshot?.error ? <Alert className="px-3">{snapshot.error}</Alert> : null}
 

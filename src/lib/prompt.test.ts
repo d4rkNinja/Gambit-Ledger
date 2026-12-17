@@ -66,6 +66,25 @@ describe('buildTurnPrompt', () => {
     expect(prompt).not.toContain('was rejected');
   });
 
+  it('stamps the per-run signature so each run is a fresh game', () => {
+    const prompt = buildTurnPrompt('white', startContext());
+    expect(prompt).toContain('Run signature: test-run-signature.');
+  });
+
+  it('invites opening variety on the first move only', () => {
+    const opening = buildTurnPrompt('white', startContext());
+    expect(opening).toContain('first move of a fresh game');
+    const later = buildTurnPrompt(
+      'black',
+      makeTurnContext({
+        currentState: makeChessState({ ply: 3 }),
+        moveHistory: ['e4', 'e5', 'Nf3'],
+      }),
+    );
+    expect(later).not.toContain('first move of a fresh game');
+    expect(later).toContain('Run signature: test-run-signature.');
+  });
+
   it('includes rejected attempt feedback', () => {
     const response = failureResponse('The move does not satisfy chess rules in this position.');
     const feedback = moveFeedback(2, { from: 'e2', to: 'e5' }, response);

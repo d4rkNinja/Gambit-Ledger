@@ -140,6 +140,8 @@ export class BenchmarkEngine {
   private error: string | null = null;
   private currentTurnId: string | null = null;
   private rejectedFingerprints = new Map<string, Set<string>>();
+  // Minted once per run so every game gets a distinct prompt signature.
+  private readonly runSignature: string = uid('run');
 
   constructor(options: BenchmarkEngineOptions) {
     this.config = options;
@@ -344,6 +346,7 @@ export class BenchmarkEngine {
     const context: AgentTurnContext = {
       gameId: this.config.benchmarkId,
       turnId,
+      runSignature: this.runSignature,
       assignedColor: color,
       currentState: this.session.state,
       stateHistory: [...this.session.stateHistory],

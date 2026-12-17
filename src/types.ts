@@ -140,6 +140,12 @@ export interface ChessState {
 export interface AgentTurnContext {
   gameId: string;
   turnId: string;
+  /**
+   * Unique per-run signature (random, minted once per engine run). Stamped
+   * into every turn prompt so runs are fresh independent games instead of
+   * byte-identical replays of the same conversation.
+   */
+  runSignature: string;
   assignedColor: AgentColor;
   currentState: ChessState;
   stateHistory: ChessState[];

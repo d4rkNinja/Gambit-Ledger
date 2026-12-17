@@ -75,6 +75,7 @@ export function makeTurnContext(overrides: Partial<AgentTurnContext> = {}): Agen
   return {
     gameId: 'benchmark-test',
     turnId: 'turn-1',
+    runSignature: 'test-run-signature',
     assignedColor: 'white',
     currentState: makeChessState(),
     stateHistory: [makeChessState()],

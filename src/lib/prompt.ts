@@ -186,7 +186,19 @@ export function buildTurnPrompt(
   context: AgentTurnContext,
   feedback?: RejectedAttemptFeedback,
 ): string {
-  const base = `It is your turn as ${color} (ply ${context.currentState.ply}). Call make_chess_move exactly once with from, to, and promotion when required. Do not return a legal move list or ask for assistance.`;
+  // Per-run signature: every run is a fresh independent game. Stamping it
+  // into each turn prompt keeps runs from being byte-identical repeats of
+  // the previous game (same position would otherwise often reopen with
+  // the same move).
+  const signatureLine = `Run signature: ${context.runSignature}.`;
+  // On the first move of a game, explicitly vary the opening: several
+  // first moves are equally strong, and repeating the previous run's
+  // opening is not required.
+  const openingLine =
+    context.currentState.ply === 0
+      ? ' This is the first move of a fresh game. Several opening moves are equally strong; choose the one this run favors and feel free to vary your usual first move.'
+      : '';
+  const base = `It is your turn as ${color} (ply ${context.currentState.ply}). ${signatureLine}${openingLine} Call make_chess_move exactly once with from, to, and promotion when required. Do not return a legal move list or ask for assistance.`;
   if (!feedback) return base;
 
   const attempted = feedback.arguments

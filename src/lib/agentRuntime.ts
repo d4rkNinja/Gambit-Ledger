@@ -8,6 +8,7 @@ import {
 } from '@openai/agents';
 import OpenAI from 'openai';
 import { z } from 'zod';
+import { modelRejectsTemperature } from '@/lib/agents';
 import { addUsage, EMPTY_USAGE } from '@/lib/metrics';
 import { redactSecrets } from '@/lib/utils';
 import type {
@@ -401,7 +402,12 @@ export class OpenAIAgentExecutor implements AgentExecutor {
       toolChoice: 'auto',
       parallelToolCalls: false,
     };
-    if (config.temperature != null) modelSettings.temperature = config.temperature;
+    // Temperature gives real sampling variety (blank = provider default,
+    // often near-deterministic, so every run repeats the same opening).
+    // Reasoning models reject the parameter, so skip it for them.
+    if (config.temperature != null && !modelRejectsTemperature(config.model)) {
+      modelSettings.temperature = config.temperature;
+    }
     if (config.reasoningEffort !== 'provider-default') {
       modelSettings.reasoning = { effort: config.reasoningEffort };
     }
