@@ -1,5 +1,5 @@
 import { CONTEXT_RESERVE_FRACTION, resolveRetryOptions } from '@/lib/agents';
-import { ChessSession, parseFen } from '@/lib/chess';
+import { ChessSession, humanReadableBoard, parseFen } from '@/lib/chess';
 import { addUsage, computeAgentMetrics, EMPTY_USAGE, normalizeUsage } from '@/lib/metrics';
 import { buildSystemPrompt, buildTurnPrompt, moveFeedback } from '@/lib/prompt';
 import { redactSecrets } from '@/lib/utils';
@@ -21,8 +21,11 @@ import {
   type ExecutionLog,
   type LogKind,
   type MoveRecord,
+  type MoveToolFailure,
   type MoveToolInput,
   type MoveToolResponse,
+  type MoveToolState,
+  type RejectedMoveSummary,
   type TerminationReason,
   type TurnAttempt,
   type TurnRecord,
@@ -565,7 +568,7 @@ export class BenchmarkEngine {
           {
             arguments: attempt.rawArguments,
             parsedArguments: attempt.parsedArguments,
-            response: GENERIC_REJECTION,
+            response: { ...GENERIC_REJECTION, state: this.stateView() },
             failureKind: attempt.failureKind ?? 'invalid-arguments',
           },
         ];
@@ -690,6 +693,7 @@ export class BenchmarkEngine {
             failure === 'missing-tool-call'
               ? 'No move was submitted.'
               : attempt.error ?? 'The move could not be executed.',
+          state: this.stateView(),
         } satisfies MoveToolResponse);
       this.addLog(color, 'rejected', `Attempt ${attemptNumber} rejected`, response.message, attempt.durationMs, attempt.usage.totalTokens, turnId, attemptNumber);
       feedback = moveFeedback(attemptNumber, attempt.parsedArguments, response);
@@ -719,6 +723,18 @@ export class BenchmarkEngine {
             : 'The agent could not complete its turn.',
       ),
     );
+  }
+
+  /** Compact board view attached to tool responses so the model can re-anchor. */
+  private stateView(): MoveToolState {
+    const lastAccepted = this.session.moves.at(-1);
+    return {
+      fen: this.session.state.fen,
+      turn: this.session.turn,
+      isCheck: this.session.state.isCheck,
+      board: humanReadableBoard(this.session.state.board),
+      lastMove: lastAccepted ? lastAccepted.san : null,
+    };
   }
 
   private failTurn(turn: TurnRecord, failureKind: TurnAttempt['failureKind'], message: string): void {
@@ -756,6 +772,36 @@ export class BenchmarkEngine {
       });
       return response;
     };
+    const rejectedSoFar = (): RejectedMoveSummary[] => {
+      const history: RejectedMoveSummary[] = [];
+      for (const entry of turn.attempts) {
+        if (!entry.response || entry.response.valid) continue;
+        history.push({
+          attempt: entry.attemptNumber,
+          move: entry.parsedArguments
+            ? [entry.parsedArguments.from, entry.parsedArguments.to, entry.parsedArguments.promotion ?? ''].join('')
+            : 'malformed',
+          reason: entry.response.message,
+        });
+      }
+      return history;
+    };
+    // Failure responses re-anchor the model: the unchanged state plus every
+    // rejected attempt this turn, so it can restore its plan without repeating.
+    const rejection = (message: string): MoveToolFailure => {
+      const attempted = parsed ? [parsed.from, parsed.to, parsed.promotion ?? ''].join('') : null;
+      const rejectedThisTurn = rejectedSoFar();
+      if (attempted) {
+        rejectedThisTurn.push({ attempt: attempt.attemptNumber, move: attempted, reason: message });
+      }
+      return {
+        valid: false,
+        message,
+        state: this.stateView(),
+        ...(attempted ? { attempted } : {}),
+        rejectedThisTurn,
+      };
+    };
     this.addLog(
       turn.color,
       'tool-call',
@@ -770,50 +816,55 @@ export class BenchmarkEngine {
     if (turn.acceptedMove) {
       this.addLog(turn.color, 'rejected', 'Duplicate tool call ignored', 'A move was already accepted for this turn.', null, null, turn.id, attempt.attemptNumber);
       this.emit();
-      return recordOutcome(GENERIC_REJECTION, 'duplicate-tool-call');
+      return recordOutcome(rejection('A move was already accepted for this turn.'), 'duplicate-tool-call');
     }
     if (attempt.finishedAt != null || turn.attempts.at(-1) !== attempt) {
       this.addLog(turn.color, 'rejected', 'Stale tool call ignored', 'The attempt is no longer active.', null, null, turn.id, attempt.attemptNumber);
-      return recordOutcome(GENERIC_REJECTION, 'aborted');
+      return recordOutcome(rejection('The attempt is no longer active.'), 'aborted');
     }
     if (this.outcome || this.stopRequested || signal.aborted) {
       attempt.failureKind ??= 'aborted';
-      attempt.response ??= GENERIC_REJECTION;
+      const abortedRejection = rejection('Turn is no longer active.');
+      attempt.response ??= abortedRejection;
       attempt.internalReason ??= 'Turn is no longer active.';
       this.emit();
-      return recordOutcome(GENERIC_REJECTION, 'aborted');
+      return recordOutcome(abortedRejection, 'aborted');
     }
     if (this.session.detectOutcome()) {
       attempt.failureKind = 'illegal-move';
-      attempt.response = GENERIC_REJECTION;
+      const inactiveRejection = rejection('The game is no longer active.');
+      attempt.response = inactiveRejection;
       attempt.internalReason = 'The game is no longer active.';
       this.emit();
-      return recordOutcome(GENERIC_REJECTION, 'illegal-move');
+      return recordOutcome(inactiveRejection, 'illegal-move');
     }
     if (this.session.turn !== turn.color) {
       attempt.failureKind = 'illegal-move';
-      attempt.response = GENERIC_REJECTION;
+      const wrongTurnRejection = rejection('It is not this agent\'s turn.');
+      attempt.response = wrongTurnRejection;
       attempt.internalReason = 'It is not this agent\'s turn.';
       this.emit();
-      return recordOutcome(GENERIC_REJECTION, 'illegal-move');
+      return recordOutcome(wrongTurnRejection, 'illegal-move');
     }
     if (!parsed) {
       attempt.failureKind = 'invalid-arguments';
-      attempt.response = GENERIC_REJECTION;
+      const malformedRejection = rejection('Tool arguments do not match the make_chess_move schema.');
+      attempt.response = malformedRejection;
       attempt.internalReason = 'Tool arguments do not match the make_chess_move schema.';
       this.emit();
-      return recordOutcome(GENERIC_REJECTION, 'invalid-arguments');
+      return recordOutcome(malformedRejection, 'invalid-arguments');
     }
 
     const rejected = this.rejectedFingerprints.get(turn.id) ?? new Set<string>();
     const key = fingerprint(parsed, input);
     if (rejected.has(key)) {
       attempt.failureKind = 'duplicate-tool-call';
-      attempt.response = GENERIC_REJECTION;
+      const repeatedRejection = rejection('This move was already rejected in the same position.');
+      attempt.response = repeatedRejection;
       attempt.internalReason = 'This move was already rejected in the same position.';
       this.addLog(turn.color, 'rejected', 'Repeated rejected move', 'The agent repeated a move already rejected in this position.', null, null, turn.id, attempt.attemptNumber);
       this.emit();
-      return recordOutcome(GENERIC_REJECTION, 'duplicate-tool-call');
+      return recordOutcome(repeatedRejection, 'duplicate-tool-call');
     }
 
     const committed = this.session.validateAndApply(parsed, turn.id);
@@ -821,10 +872,11 @@ export class BenchmarkEngine {
       rejected.add(key);
       this.rejectedFingerprints.set(turn.id, rejected);
       attempt.failureKind = 'illegal-move';
-      attempt.response = GENERIC_REJECTION;
+      const illegalRejection = rejection(committed.reason);
+      attempt.response = illegalRejection;
       attempt.internalReason = committed.reason;
       this.emit();
-      return recordOutcome(GENERIC_REJECTION, 'illegal-move');
+      return recordOutcome(illegalRejection, 'illegal-move');
     }
 
     const success: MoveToolResponse = {
@@ -836,6 +888,7 @@ export class BenchmarkEngine {
         uci: committed.move.uci,
       },
       message: 'Move accepted.',
+      state: this.stateView(),
     };
     attempt.response = success;
     attempt.failureKind = null;

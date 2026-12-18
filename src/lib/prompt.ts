@@ -136,18 +136,26 @@ Do not attempt additional moves after receiving a successful tool response.
 
 Your only objective is to play the strongest chess move you can determine independently.
 
-### Current game information
+### Game history (append-only)
+
+Complete chronological board history ({{historyLength}} positions, initial position first):
+Each line is a complete FEN: piece placement, side to move, castling rights, en passant target and move counters.
+{{stateHistory}}
+{{historyNote}}
+
+Complete accepted move history (SAN):
+{{moveHistory}}
+
+### Current position
 
 Assigned color:
 {{assignedColor}}
-
-Current position (ChessState JSON):
-{{currentState}}
 
 Current board (human-readable, rank 8 at top):
 {{boardMatrix}}
 
 Position metadata:
+- Side to move: {{turn}}
 - Castling rights: {{castlingRights}}
 - En passant target: {{enPassant}}
 - Half-move counter: {{halfmove}}
@@ -156,20 +164,13 @@ Position metadata:
 - Is your king currently in check: {{isCheck}}
 - Current FEN: {{fen}}
 
-Complete chronological board history ({{historyLength}} positions, initial position first):
-{{stateHistory}}
-{{historyNote}}
-
-Complete accepted move history (SAN):
-{{moveHistory}}
-
-Analyze the position and execute your selected move.`;
+Analyze the current position and execute your selected move.`;
 
 export function buildSystemPrompt(color: AgentColor, context: AgentTurnContext): string {
   const meta = parseFen(context.currentState.fen);
   return SYSTEM_PROMPT_TEMPLATE.replaceAll('{{assignedColor}}', color)
-    .replace('{{currentState}}', JSON.stringify(context.currentState, null, 2))
     .replace('{{boardMatrix}}', humanReadableBoard(context.currentState.board))
+    .replace('{{turn}}', context.currentState.turn)
     .replace('{{castlingRights}}', meta.castlingRights === '-' ? 'none' : meta.castlingRights)
     .replace('{{enPassant}}', meta.enPassantTarget ?? 'none')
     .replace('{{halfmove}}', String(meta.halfmoveClock))
@@ -178,7 +179,10 @@ export function buildSystemPrompt(color: AgentColor, context: AgentTurnContext):
     .replace('{{isCheck}}', context.currentState.isCheck ? 'yes' : 'no')
     .replace('{{fen}}', context.currentState.fen)
     .replace('{{historyLength}}', String(context.stateHistory.length))
-    .replace('{{stateHistory}}', JSON.stringify(context.stateHistory, null, 2))
+    // One FEN per position: the full board is derivable from it, so the
+    // history stays append-only and cheap instead of re-sending every
+    // position's board matrix on every turn.
+    .replace('{{stateHistory}}', context.stateHistory.map((state) => `${state.ply}. ${state.fen}`).join('\n'))
     .replace(
       '{{historyNote}}',
       context.historyTrimmed && (context.trimmedPositionCount ?? 0) > 0

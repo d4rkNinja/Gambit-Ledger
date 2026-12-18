@@ -1,5 +1,5 @@
 export const PROTOCOL_VERSION = '1.0.0';
-export const PROMPT_VERSION = 'gambit-chess-agent-v1';
+export const PROMPT_VERSION = 'gambit-chess-agent-v2';
 export const BENCHMARK_FORMAT_VERSION = 1;
 
 export type AgentColor = 'white' | 'black';
@@ -182,6 +182,25 @@ export interface MoveToolInput {
   promotion?: 'q' | 'r' | 'b' | 'n';
 }
 
+/** Board state returned with a tool response so the model can re-anchor. */
+export interface MoveToolState {
+  fen: string;
+  turn: AgentColor;
+  isCheck: boolean;
+  /** Human-readable board, rank 8 at top. */
+  board: string;
+  /** SAN of the last accepted move, or null before the first move. */
+  lastMove: string | null;
+}
+
+/** One rejected move attempt, kept so the model does not repeat it. */
+export interface RejectedMoveSummary {
+  attempt: number;
+  /** Attempted move as coordinates (e2e4, e7e8q), or "malformed". */
+  move: string;
+  reason: string;
+}
+
 export interface MoveToolSuccess {
   valid: true;
   move: {
@@ -191,11 +210,19 @@ export interface MoveToolSuccess {
     uci: string;
   };
   message: 'Move accepted.';
+  /** Board after the accepted move. */
+  state?: MoveToolState;
 }
 
 export interface MoveToolFailure {
   valid: false;
   message: string;
+  /** Unchanged board at the time of rejection. */
+  state?: MoveToolState;
+  /** The move that was attempted (e2e4), when it parsed. */
+  attempted?: string;
+  /** Every rejected attempt in this turn, oldest first, including this one. */
+  rejectedThisTurn?: RejectedMoveSummary[];
 }
 
 export type MoveToolResponse = MoveToolSuccess | MoveToolFailure;

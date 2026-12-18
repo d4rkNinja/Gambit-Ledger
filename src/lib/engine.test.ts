@@ -88,6 +88,28 @@ describe('BenchmarkEngine lifecycle', () => {
     expect(turn.attempts[0].response?.valid).toBe(false);
     expect(turn.attempts[1].response?.valid).toBe(true);
     expect(turn.attempts[1].turnPrompt).toContain('was rejected');
+    expect(turn.attempts[1].turnPrompt).toContain('rejectedThisTurn');
+
+    // A rejected response carries the UNCHANGED state and the rejected history,
+    // so the model can restore its plan instead of repeating the move.
+    const firstResponse = turn.attempts[0].response;
+    expect(firstResponse?.valid).toBe(false);
+    if (firstResponse && !firstResponse.valid) {
+      expect(firstResponse.state?.fen).toBe(START_FEN);
+      expect(firstResponse.state?.lastMove).toBeNull();
+      expect(firstResponse.attempted).toBe('e7e5');
+      expect(firstResponse.rejectedThisTurn).toHaveLength(1);
+      expect(firstResponse.rejectedThisTurn?.[0]).toMatchObject({ attempt: 1, move: 'e7e5' });
+    }
+
+    // An accepted response carries the resulting state.
+    const acceptedResponse = turn.attempts[1].response;
+    expect(acceptedResponse?.valid).toBe(true);
+    if (acceptedResponse?.valid) {
+      expect(acceptedResponse.state?.lastMove).toBe('e4');
+      expect(acceptedResponse.state?.fen.split(' ')[0]).toContain('4P3');
+      expect(acceptedResponse.state?.turn).toBe('black');
+    }
     expect(snapshot.moves).toHaveLength(1);
     expect(snapshot.stateHistory).toHaveLength(2);
   });
@@ -112,6 +134,12 @@ describe('BenchmarkEngine lifecycle', () => {
     });
     expect(snapshot.turns[0].status).toBe('failed');
     expect(snapshot.turns[0].attempts).toHaveLength(2);
+    // Rejection history accumulates across attempts within the turn.
+    const secondRejection = snapshot.turns[0].attempts[1].response;
+    if (secondRejection && !secondRejection.valid) {
+      expect(secondRejection.rejectedThisTurn).toHaveLength(2);
+      expect(secondRejection.rejectedThisTurn?.map((entry) => entry.move)).toEqual(['e7e5', 'd7d5']);
+    }
     expect(snapshot.moves).toHaveLength(0);
   });
 

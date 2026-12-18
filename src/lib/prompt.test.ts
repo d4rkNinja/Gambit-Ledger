@@ -29,6 +29,15 @@ describe('buildSystemPrompt', () => {
     expect(prompt).not.toContain('{{');
   });
 
+  it('sends history as FEN lines and the board only once', () => {
+    const prompt = buildSystemPrompt('white', startContext());
+    expect(prompt).toContain(`0. ${START_FEN}`);
+    // The current position is the only board matrix rendered.
+    expect(prompt.match(/8  r n b q k b n r/g)).toHaveLength(1);
+    expect(prompt).not.toContain('Current position (ChessState JSON)');
+    expect(prompt).toContain('Side to move: white');
+  });
+
   it('reports check, en passant and move history', () => {
     const context = makeTurnContext({
       assignedColor: 'black',
