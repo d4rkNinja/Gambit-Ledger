@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect } from 'react';
 import { ArenaView } from '@/components/arena/ArenaView';
 import { Header } from '@/components/Header';
 import { useBenchmarkStore } from '@/store/benchmarkStore';
+import { PROMPT_VERSION, PROTOCOL_VERSION } from '@/types';
 
 const AnalyticsView = lazy(() =>
   import('@/components/analytics/AnalyticsView').then((module) => ({ default: module.AnalyticsView })),
@@ -58,7 +59,7 @@ export default function App() {
         <div className="mx-auto flex max-w-[1800px] flex-wrap items-center justify-between gap-2 px-3 py-3 font-mono text-micro uppercase tracking-[0.08em] text-muted-foreground md:px-5">
           <span>Gambit Ledger · frontend-only reasoning benchmark</span>
           <span>No chess engine · no opening book · no tablebase · no server</span>
-          <span>Protocol 1.0 · prompt gambit-chess-agent-v1</span>
+          <span>Protocol {PROTOCOL_VERSION} · prompt {PROMPT_VERSION}</span>
         </div>
       </footer>
     </div>

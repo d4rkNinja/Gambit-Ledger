@@ -1,5 +1,6 @@
 import { START_FEN } from '@/lib/chess';
 import { EMPTY_USAGE } from '@/lib/metrics';
+import { PROMPT_VERSION } from '@/types';
 import type {
   AgentConfig,
   AgentMetrics,
@@ -232,7 +233,7 @@ export function makeBenchmarkRecord(overrides: Partial<BenchmarkRecord> = {}): B
     timestamp: 1_700_000_000_000,
     completedAt: 1_700_000_010_000,
     protocolVersion: '1.0.0',
-    promptVersion: 'gambit-chess-agent-v1',
+    promptVersion: PROMPT_VERSION,
     mode: 'single',
     initialFen: START_FEN,
     finalFen: START_FEN,
