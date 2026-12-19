@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { BenchmarkEngine, estimateTokens, fitStateHistory, parseMoveInput } from '@/lib/engine';
+import { BenchmarkEngine, contextBudgetWarning, estimateTokens, parseMoveInput } from '@/lib/engine';
+import { MAX_OUTPUT_TOKENS_LIMIT } from '@/lib/agents';
 import { START_FEN } from '@/lib/chess';
-import type { BenchmarkSettings, BenchmarkSnapshot, ChessState, MoveToolResponse } from '@/types';
+import type { BenchmarkSettings, BenchmarkSnapshot, MoveToolResponse } from '@/types';
 import {
   createScriptedExecutorFactory,
   type ExecutorEntry,
   type ScriptStep,
 } from '@/test/fakeExecutor';
-import { makeAgentConfig, makeChessState, waitFor } from '@/test/fixtures';
+import { makeAgentConfig, waitFor } from '@/test/fixtures';
 
 interface EngineHarness {
   engine: BenchmarkEngine;
@@ -71,6 +72,33 @@ describe('BenchmarkEngine lifecycle', () => {
     expect(snapshot.record?.stateHistory).toHaveLength(2);
     expect(harness.snapshots.length).toBeGreaterThan(1);
     expect(harness.snapshots.at(-1)?.status).toBe('completed');
+  });
+
+  it('sends only the current position to each agent, never past states', async () => {
+    const harness = makeEngine(
+      [
+        { kind: 'tool', input: { from: 'e2', to: 'e4' } },
+        { kind: 'tool', input: { from: 'e7', to: 'e5' } },
+        { kind: 'tool', input: { from: 'g1', to: 'f3' } },
+        { kind: 'tool', input: { from: 'b8', to: 'c6' } },
+      ],
+      { settings: { maxPly: 4 } },
+    );
+    await runToCompletion(harness);
+    const turns = harness.engine.getSnapshot().turns;
+    const whiteTurns = turns.filter((turn) => turn.color === 'white');
+    expect(whiteTurns.length).toBeGreaterThan(1);
+    // The system prompt is stable for the same color across turns.
+    expect(whiteTurns[1].systemPrompt).toBe(whiteTurns[0].systemPrompt);
+    for (const turn of turns) {
+      expect(turn.systemPrompt).not.toContain('### Game history');
+      expect(turn.systemPrompt).not.toContain('0 | (start) |');
+      expect(turn.turnPrompt).toContain(`- Current FEN: ${turn.context.currentState.fen}`);
+      for (const past of turn.context.stateHistory.slice(0, -1)) {
+        expect(turn.systemPrompt).not.toContain(past.fen);
+        expect(turn.turnPrompt).not.toContain(past.fen);
+      }
+    }
   });
 
   it('retries after an illegal move and keeps rejects out of history', async () => {
@@ -224,6 +252,56 @@ describe('BenchmarkEngine lifecycle', () => {
     expect(snapshot.outcome).toMatchObject({ result: 'forfeit', reason: 'api-failure' });
     expect(snapshot.turns[0].attempts).toHaveLength(1);
     expect(snapshot.turns[0].error).toContain('upstream exploded');
+  });
+
+  it('raises the max output budget on each retry after an empty length truncation', async () => {
+    const harness = makeEngine(
+      [
+        { kind: 'error', error: 'output-truncated', message: 'output budget exhausted' },
+        { kind: 'tool', input: { from: 'e2', to: 'e4' } },
+      ],
+      { settings: { maxPly: 1 }, white: { maxOutputTokens: 4096, maxIllegalAttempts: 3 } },
+    );
+    await runToCompletion(harness);
+
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.moves).toHaveLength(1);
+    expect(snapshot.turns[0].status).toBe('accepted');
+    expect(snapshot.turns[0].attempts[0].failureKind).toBe('output-truncated');
+    expect(harness.entries[0].request.config.maxOutputTokens).toBe(4096);
+    expect(harness.entries[1].request.config.maxOutputTokens).toBe(8192);
+  });
+
+  it('forfeits after exhausting retries on repeated output truncation', async () => {
+    const harness = makeEngine(
+      [
+        { kind: 'error', error: 'output-truncated' },
+        { kind: 'error', error: 'output-truncated' },
+      ],
+      { settings: { maxPly: 10 }, white: { maxOutputTokens: 4096, maxIllegalAttempts: 2 } },
+    );
+    await runToCompletion(harness);
+
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.outcome).toMatchObject({
+      result: 'forfeit',
+      forfeitColor: 'white',
+      reason: 'api-failure',
+    });
+    expect(snapshot.turns[0].attempts).toHaveLength(2);
+    expect(harness.entries.map((entry) => entry.request.config.maxOutputTokens)).toEqual([4096, 8192]);
+  });
+
+  it('does not retry output truncation once the budget is at the limit', async () => {
+    const harness = makeEngine([{ kind: 'error', error: 'output-truncated' }], {
+      settings: { maxPly: 10 },
+      white: { maxOutputTokens: MAX_OUTPUT_TOKENS_LIMIT, maxIllegalAttempts: 7 },
+    });
+    await runToCompletion(harness);
+
+    const snapshot = harness.engine.getSnapshot();
+    expect(snapshot.outcome).toMatchObject({ result: 'forfeit', reason: 'api-failure' });
+    expect(snapshot.turns[0].attempts).toHaveLength(1);
   });
 
   it('retries after a max-turns failure, then accepts the move', async () => {
@@ -390,42 +468,23 @@ describe('BenchmarkEngine lifecycle', () => {
   });
 });
 
-describe('fitStateHistory', () => {
-  function historyOf(length: number): ChessState[] {
-    return Array.from({ length }, (_, ply) => makeChessState({ ply }));
-  }
-
+describe('context budget', () => {
   it('estimates tokens at roughly 4 chars per token', () => {
     expect(estimateTokens('12345678')).toBe(2);
     expect(estimateTokens('')).toBe(0);
   });
 
-  it('keeps everything when no window is configured', () => {
-    const history = historyOf(12);
-    expect(fitStateHistory(history, null)).toEqual({ stateHistory: history, trimmedCount: 0 });
-    expect(fitStateHistory(history, undefined)).toEqual({
-      stateHistory: history,
-      trimmedCount: 0,
-    });
+  it('warns only when the window cannot fit the prompt plus the reply', () => {
+    const prompt = 'x'.repeat(4000); // ~1000 tokens
+    expect(contextBudgetWarning(prompt, null, 4096)).toBeNull();
+    expect(contextBudgetWarning(prompt, 4_000_000, 4096)).toBeNull();
+    expect(contextBudgetWarning(prompt, 2000, 900)).toBeNull();
+    const warning = contextBudgetWarning(prompt, 200, 100);
+    expect(warning).toContain('exceeds the configured 200-token context window');
+    expect(warning).toContain('The prompt is still sent unchanged');
   });
 
-  it('keeps everything when the history fits the window', () => {
-    const history = historyOf(3);
-    expect(fitStateHistory(history, 4_000_000).trimmedCount).toBe(0);
-  });
-
-  it('trims oldest positions first and always keeps the current one last', () => {
-    const history = historyOf(20);
-    const fitted = fitStateHistory(history, 200);
-    expect(fitted.trimmedCount).toBeGreaterThan(0);
-    expect(fitted.stateHistory.length).toBe(20 - fitted.trimmedCount);
-    expect(fitted.stateHistory.at(-1)?.ply).toBe(19);
-    expect(fitted.stateHistory[0].ply).toBe(fitted.trimmedCount);
-  });
-});
-
-describe('context fitting in a live turn', () => {
-  it('hands a trimmed history to a small-window agent and notes it in the prompt', async () => {
+  it('warns when a small window cannot fit the current-position prompt, without truncating it', async () => {
     const harness = makeEngine(
       [
         { kind: 'tool', input: { from: 'e2', to: 'e4' } },
@@ -435,34 +494,38 @@ describe('context fitting in a live turn', () => {
         { kind: 'tool', input: { from: 'f1', to: 'b5' } },
         { kind: 'tool', input: { from: 'b5', to: 'a4' } },
       ],
-      { settings: { maxPly: 10 }, black: { contextWindowTokens: 200 } },
+      { settings: { maxPly: 10 }, black: { contextWindowTokens: 1000, maxOutputTokens: 990 } },
     );
     await runToCompletion(harness);
     const snapshot = harness.engine.getSnapshot();
     const blackTurn = snapshot.turns.find((turn) => turn.color === 'black');
     expect(blackTurn).toBeDefined();
-    expect(snapshot.stateHistory.length).toBeGreaterThan(blackTurn!.context.stateHistory.length);
-    expect(blackTurn!.context.historyTrimmed).toBe(true);
-    expect(blackTurn!.context.trimmedPositionCount).toBeGreaterThan(0);
+    // The audit record still keeps every position...
+    expect(blackTurn!.context.stateHistory).toHaveLength(blackTurn!.plyAtStart + 1);
     expect(blackTurn!.context.stateHistory.at(-1)?.fen).toBe(
       snapshot.stateHistory[blackTurn!.plyAtStart]?.fen,
     );
-    expect(blackTurn!.systemPrompt).toContain('were omitted to fit your context window');
-    // White (no window configured) always receives the full history.
-    const whiteTurn = snapshot.turns.find((turn) => turn.color === 'white');
-    expect(whiteTurn!.context.historyTrimmed).toBe(false);
+    // ...but only the current position is sent to the model.
+    expect(blackTurn!.context.contextWarning).toContain('context window');
+    expect(blackTurn!.turnPrompt).toContain('Context note:');
+    expect(blackTurn!.turnPrompt).toContain(`- Current FEN: ${blackTurn!.context.currentState.fen}`);
+    expect(blackTurn!.systemPrompt).not.toContain('### Game history');
+    expect(blackTurn!.systemPrompt).not.toContain('0 | (start) |');
+    for (const past of blackTurn!.context.stateHistory.slice(0, -1)) {
+      expect(blackTurn!.systemPrompt).not.toContain(past.fen);
+      expect(blackTurn!.turnPrompt).not.toContain(past.fen);
+    }
   });
 
-  it('hands the full history to a large-window agent', async () => {
+  it('adds no warning for a large-window agent', async () => {
     const harness = makeEngine([{ kind: 'tool', input: { from: 'e2', to: 'e4' } }], {
       settings: { maxPly: 1 },
       white: { contextWindowTokens: 4_000_000 },
     });
     await runToCompletion(harness);
     const turn = harness.engine.getSnapshot().turns[0];
-    expect(turn.context.historyTrimmed).toBe(false);
+    expect(turn.context.contextWarning).toBeNull();
     expect(turn.context.stateHistory).toHaveLength(1);
-    expect(turn.systemPrompt).not.toContain('omitted to fit');
   });
 });
 

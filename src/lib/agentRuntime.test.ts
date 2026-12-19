@@ -1,11 +1,62 @@
+import OpenAI from 'openai';
 import { describe, expect, it } from 'vitest';
+import { readCachedInputTokens } from '@/lib/providers';
 import {
   AGENT_MAX_TURNS,
+  hasHintFallback,
   isRetryableExecutionError,
+  OpenAIAgentExecutor,
   parseRetryAfterMs,
+  resetHintFallbacks,
   resolveMaxRequestRetries,
   retryDelayMs,
 } from '@/lib/agentRuntime';
+import { makeAgentConfig, makeTurnContext } from '@/test/fixtures';
+import type { AgentExecutionRequest } from '@/types';
+
+describe('cache hint transport', () => {
+  it('forwards x-session-id through the real OpenAI SDK request and parses cached usage', async () => {
+    const captured: Array<{ url: string; headers: Headers }> = [];
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured.push({ url: String(input), headers: new Headers(init?.headers) });
+      return new Response(
+        JSON.stringify({
+          id: 'chatcmpl-1',
+          object: 'chat.completion',
+          created: 0,
+          model: 'subq-savant-1.4',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            total_tokens: 12,
+            prompt_tokens_details: { cached_tokens: 8 },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const client = new OpenAI({
+      apiKey: 'sk-test-key-not-logged',
+      baseURL: 'https://api.subq.ai/v1',
+      dangerouslyAllowBrowser: true,
+      maxRetries: 0,
+      fetch: fakeFetch,
+      defaultHeaders: { 'x-session-id': 'gambit-abc12345' },
+    });
+    const completion = await client.chat.completions.create({
+      model: 'subq-savant-1.4',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0].headers.get('x-session-id')).toBe('gambit-abc12345');
+    expect(captured[0].url).toContain('api.subq.ai');
+    // The provider reports cached tokens in prompt_tokens_details.
+    expect(readCachedInputTokens(completion.usage as unknown as Record<string, unknown>)).toBe(8);
+  });
+});
 
 describe('retry limits', () => {
   it('uses a 7-turn SDK budget so the model can recover before failing the attempt', () => {
@@ -60,7 +111,7 @@ describe('isRetryableExecutionError', () => {
   });
 
   it('does not retry non-transient kinds regardless of status', () => {
-    for (const kind of ['context', 'auth', 'aborted', 'timeout', 'context-overflow', 'illegal-move', 'missing-tool-call'] as const) {
+    for (const kind of ['context', 'auth', 'aborted', 'timeout', 'context-overflow', 'output-truncated', 'illegal-move', 'missing-tool-call'] as const) {
       expect(isRetryableExecutionError({ kind, status: 429 }), kind).toBe(false);
       expect(isRetryableExecutionError({ kind }), kind).toBe(false);
     }
@@ -141,5 +192,138 @@ describe('retryDelayMs', () => {
 
   it('does not add jitter when Retry-After is present', () => {
     expect(retryDelayMs(1, 1000, 800, () => 0.999)).toBe(1000);
+  });
+});
+
+describe('empty length truncation', () => {
+  it('classifies a length-truncated response with no content as output-truncated', async () => {
+    const fakeFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          id: 'chatcmpl-1',
+          object: 'chat.completion',
+          created: 0,
+          model: 'test-model',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: null },
+              finish_reason: 'length',
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 4096, total_tokens: 4106 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch;
+
+    const executor = new OpenAIAgentExecutor({ fetch: fakeFetch });
+    const result = await executor.execute({
+      turnId: 'turn-1',
+      color: 'white',
+      config: makeAgentConfig({ maxOutputTokens: 4096 }),
+      systemPrompt: 'system prompt',
+      turnPrompt: 'turn prompt',
+      context: makeTurnContext(),
+      signal: new AbortController().signal,
+      toolHandler: async () => ({
+        valid: true as const,
+        move: { from: 'e2', to: 'e4', san: 'e4', uci: 'e2e4' },
+        message: 'Move accepted.' as const,
+      }),
+    });
+
+    expect(result.error?.kind).toBe('output-truncated');
+    expect(result.error?.message).toContain('output token budget');
+  });
+});
+
+describe('cache hint fallback', () => {
+  const subq = 'https://api.subq.ai/v1';
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const completionWithMove = () =>
+    jsonResponse({
+      id: 'chatcmpl-1',
+      object: 'chat.completion',
+      created: 0,
+      model: 'subq-savant-1.4',
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_1',
+                type: 'function',
+                function: { name: 'make_chess_move', arguments: '{"from":"e2","to":"e4"}' },
+              },
+            ],
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    });
+  const makeRequest = (overrides: Partial<AgentExecutionRequest> = {}): AgentExecutionRequest => ({
+    turnId: 'turn-1',
+    color: 'white',
+    config: makeAgentConfig({ baseUrl: subq, model: 'subq-savant-1.4', apiKey: 'sk-test' }),
+    systemPrompt: 'system prompt',
+    turnPrompt: 'turn prompt',
+    context: makeTurnContext(),
+    signal: new AbortController().signal,
+    toolHandler: async () => ({
+      valid: true as const,
+      move: { from: 'e2', to: 'e4', san: 'e4', uci: 'e2e4' },
+      message: 'Move accepted.' as const,
+    }),
+    ...overrides,
+  });
+
+  it('retries exactly once without the hint when the provider rejects it, then remembers', async () => {
+    resetHintFallbacks();
+    const seen: Array<string | null> = [];
+    const fakeFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seen.push(headers.get('x-session-id'));
+      if (headers.get('x-session-id')) {
+        return jsonResponse(
+          { error: { message: 'Unsupported parameter: x-session-id', type: 'invalid_request_error', code: 'unsupported_parameter' } },
+          400,
+        );
+      }
+      return completionWithMove();
+    }) as typeof fetch;
+
+    const executor = new OpenAIAgentExecutor({ fetch: fakeFetch });
+    const result = await executor.execute(makeRequest());
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toMatch(/^gambit-/);
+    expect(seen[1]).toBeNull();
+    expect(hasHintFallback(subq, 'subq-savant-1.4')).toBe(true);
+    expect(result.error).toBeNull();
+
+    // Remembered: the next execute never sends the hint again.
+    seen.length = 0;
+    await executor.execute(makeRequest());
+    expect(seen).toEqual([null]);
+    resetHintFallbacks();
+  });
+
+  it('does not fall back on an auth failure', async () => {
+    resetHintFallbacks();
+    const seen: Array<string | null> = [];
+    const fakeFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(new Headers(init?.headers).get('x-session-id'));
+      return jsonResponse({ error: { message: 'Invalid API key', type: 'invalid_request_error' } }, 401);
+    }) as typeof fetch;
+
+    const executor = new OpenAIAgentExecutor({ fetch: fakeFetch });
+    const result = await executor.execute(makeRequest());
+    expect(seen).toHaveLength(1);
+    expect(result.error).not.toBeNull();
+    expect(hasHintFallback(subq, 'subq-savant-1.4')).toBe(false);
   });
 });

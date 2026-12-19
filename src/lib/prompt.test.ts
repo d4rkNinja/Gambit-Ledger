@@ -12,33 +12,70 @@ function startContext() {
   });
 }
 
+const OPENING = [
+  ['e2', 'e4'],
+  ['e7', 'e5'],
+  ['g1', 'f3'],
+  ['b8', 'c6'],
+] as const;
+
 describe('buildSystemPrompt', () => {
-  it('embeds the assigned color, position and board', () => {
-    const prompt = buildSystemPrompt('white', startContext());
+  it('embeds the assigned color and rules without any position or history', () => {
+    const prompt = buildSystemPrompt('white');
     expect(prompt).toContain('Your assigned color is: white.');
-    expect(prompt).toContain(`Current FEN: ${START_FEN}`);
-    expect(prompt).toContain('8  r n b q k b n r');
-    expect(prompt).toContain('1  R N B Q K B N R');
-    expect(prompt).toContain('Castling rights: KQkq');
-    expect(prompt).toContain('En passant target: none');
-    expect(prompt).toContain('Half-move counter: 0');
-    expect(prompt).toContain('Full-move counter: 1');
-    expect(prompt).toContain('Is your king currently in check: no');
-    expect(prompt).toContain('Complete chronological board history (1 positions, initial position first):');
-    expect(prompt).toContain('Complete accepted move history (SAN):\n[]');
+    expect(prompt).toContain('You have access to exactly one tool: make_chess_move.');
     expect(prompt).not.toContain('{{');
+    expect(prompt).not.toContain('### Game history');
+    expect(prompt).not.toContain('0 | (start) |');
+    expect(prompt).not.toContain(START_FEN);
   });
 
-  it('sends history as FEN lines and the board only once', () => {
-    const prompt = buildSystemPrompt('white', startContext());
-    expect(prompt).toContain(`0. ${START_FEN}`);
-    // The current position is the only board matrix rendered.
-    expect(prompt.match(/8  r n b q k b n r/g)).toHaveLength(1);
-    expect(prompt).not.toContain('Current position (ChessState JSON)');
-    expect(prompt).toContain('Side to move: white');
+  it('omits past positions and moves after the game advances', () => {
+    const session = new ChessSession();
+    for (const [index, [from, to]] of OPENING.entries()) {
+      expect(session.validateAndApply({ from, to }, `t-${index}`).ok).toBe(true);
+    }
+    const prompt = buildSystemPrompt('white');
+    expect(prompt).toBe(buildSystemPrompt('white'));
+    for (const state of session.stateHistory) {
+      expect(prompt).not.toContain(state.fen);
+    }
+    expect(prompt).not.toContain('1 | e4 |');
+    expect(prompt).not.toContain('4 | Nc6 |');
+  });
+});
+
+describe('buildTurnPrompt', () => {
+  it('describes the turn with the current position and no feedback', () => {
+    const prompt = buildTurnPrompt('white', startContext());
+    expect(prompt).toContain('It is your turn as white (ply 0).');
+    expect(prompt).toContain('Call make_chess_move exactly once');
+    expect(prompt).toContain(`- Current FEN: ${START_FEN}`);
+    expect(prompt).toContain('- Side to move: white');
+    expect(prompt).toContain('- Is your king currently in check: no');
+    // Current board rendered exactly once.
+    expect(prompt.match(/1  R N B Q K B N R/g)).toHaveLength(1);
+    expect(prompt).not.toContain('was rejected');
   });
 
-  it('reports check, en passant and move history', () => {
+  it('sends only the current position, not earlier ones', () => {
+    const session = new ChessSession();
+    for (const [index, [from, to]] of OPENING.entries()) {
+      expect(session.validateAndApply({ from, to }, `t-${index}`).ok).toBe(true);
+    }
+    const context = makeTurnContext({
+      currentState: session.state,
+      stateHistory: [...session.stateHistory],
+      moveHistory: [...session.moveHistory],
+    });
+    const prompt = buildTurnPrompt('white', context);
+    expect(prompt).toContain(`- Current FEN: ${session.fen}`);
+    for (const state of session.stateHistory.slice(0, -1)) {
+      expect(prompt).not.toContain(state.fen);
+    }
+  });
+
+  it('reports check and metadata', () => {
     const context = makeTurnContext({
       assignedColor: 'black',
       currentState: makeChessState({
@@ -46,52 +83,23 @@ describe('buildSystemPrompt', () => {
         turn: 'white',
         isCheck: true,
       }),
-      stateHistory: [makeChessState(), makeChessState({ ply: 1 })],
-      moveHistory: ['e4'],
     });
-    const prompt = buildSystemPrompt('black', context);
-    expect(prompt).toContain('Your assigned color is: black.');
+    const prompt = buildTurnPrompt('black', context);
     expect(prompt).toContain('En passant target: e3');
     expect(prompt).toContain('Half-move counter: 5');
     expect(prompt).toContain('Full-move counter: 2');
     expect(prompt).toContain('Is your king currently in check: yes');
-    expect(prompt).toContain('(2 positions, initial position first)');
-    expect(prompt).toContain('["e4"]');
+    expect(prompt).toContain('king in check');
   });
 
-  it('renders "none" when castling rights are gone', () => {
-    const context = makeTurnContext({
-      currentState: makeChessState({ fen: '4k3/8/8/8/8/8/8/4K3 w - - 0 1' }),
-    });
-    expect(buildSystemPrompt('white', context)).toContain('Castling rights: none');
-  });
-});
-
-describe('buildTurnPrompt', () => {
-  it('describes the turn without feedback', () => {
-    const prompt = buildTurnPrompt('white', startContext());
-    expect(prompt).toContain('It is your turn as white (ply 0).');
-    expect(prompt).toContain('Call make_chess_move exactly once');
-    expect(prompt).not.toContain('was rejected');
-  });
-
-  it('stamps the per-run signature so each run is a fresh game', () => {
-    const prompt = buildTurnPrompt('white', startContext());
-    expect(prompt).toContain('Run signature: test-run-signature.');
-  });
-
-  it('invites opening variety on the first move only', () => {
-    const opening = buildTurnPrompt('white', startContext());
-    expect(opening).toContain('first move of a fresh game');
+  it('stamps the per-run signature and invites opening variety on the first move', () => {
+    expect(buildTurnPrompt('white', startContext())).toContain('Run signature: test-run-signature.');
+    expect(buildTurnPrompt('white', startContext())).toContain('first move of a fresh game');
     const later = buildTurnPrompt(
       'black',
-      makeTurnContext({
-        currentState: makeChessState({ ply: 3 }),
-        moveHistory: ['e4', 'e5', 'Nf3'],
-      }),
+      makeTurnContext({ currentState: makeChessState({ ply: 3 }), moveHistory: ['e4', 'e5', 'Nf3'] }),
     );
     expect(later).not.toContain('first move of a fresh game');
-    expect(later).toContain('Run signature: test-run-signature.');
   });
 
   it('includes rejected attempt feedback', () => {
@@ -116,6 +124,15 @@ describe('buildTurnPrompt', () => {
     expect(buildTurnPrompt('white', startContext(), feedback)).toContain(
       'Attempted tool input: malformed arguments.',
     );
+  });
+
+  it('surfaces a context warning in the turn prompt only', () => {
+    const context = makeTurnContext({
+      contextWarning: 'the prompt (~300 tokens) is too large for 200 tokens',
+    });
+    const turnPrompt = buildTurnPrompt('white', context);
+    expect(turnPrompt).toContain('Context note: the prompt (~300 tokens) is too large for 200 tokens');
+    expect(buildSystemPrompt('white')).not.toContain('Context note');
   });
 });
 

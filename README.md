@@ -1,6 +1,6 @@
 # Gambit Ledger
 
-A frontend-only chess reasoning benchmark in which two independent LLM agents play a full game of chess against each other. Each agent receives the complete position and game history every turn and must submit its move through a single tool call. Nothing else chooses moves for it.
+A frontend-only chess reasoning benchmark in which two independent LLM agents play a full game of chess against each other. Each agent receives only the current position every turn and must submit its move through a single tool call. Nothing else chooses moves for it.
 
 There is **no chess engine, no search, no opening book, no tablebase, no move hints and no auto-correction**. The only chess logic in the app validates whether a submitted move is legal and applies it (`chess.js`). If an agent submits an illegal move, the board does not change; it is told why and may try again until its attempt budget runs out.
 
@@ -96,7 +96,7 @@ The reasoning effort, timeout, attempts, temperature and pricing fields apply to
 
 Full details: [docs/BENCHMARK_PROTOCOL.md](docs/BENCHMARK_PROTOCOL.md).
 
-- Every turn sends the agent the **complete current state**, the **entire chronological state history** and the **full SAN move history**, not a sliding window.
+- Every turn sends the agent **only the current position** (board, FEN, side to move, castling rights, en passant target, move counters, check status). Earlier positions and the move history are not re-sent, so the prompt does not grow with the game. The complete history is still recorded in every benchmark record for audit and draw detection.
 - The agent has exactly **one tool**, `make_chess_move({ from, to, promotion? })`, with a strict schema. It cannot request legal move lists, hints or engine analysis, and the prompt says so.
 - Rejected attempts are retried with explicit feedback up to `maxIllegalAttempts`. A move already rejected in the same position is rejected as a duplicate without re-checking the board.
 - A turn ends on an accepted move, a terminal failure, or the user stopping the run.
@@ -198,6 +198,6 @@ src/
 
 ### Testing status
 
-`npm test` runs 104 deterministic Vitest tests across 8 files covering chess rules, the benchmark engine with a scripted fake executor, metrics, prompts, IndexedDB persistence, exports and tournament aggregation. `npx tsc -p tsconfig.app.json --noEmit` and `npm run build` pass.
+`npm test` runs 181 deterministic Vitest tests across 12 files covering chess rules, the benchmark engine with a scripted fake executor, the agent runtime and provider adapters, agents, metrics, prompts, IndexedDB persistence, exports, replay video and tournament aggregation. `npx tsc -p tsconfig.app.json --noEmit` and `npm run build` pass.
 
 The app was also exercised in a real browser against a local OpenAI Chat Completions-compatible mock: two independent agent turns (White and Black), single-step pause, exact prompt inspection, live analytics, illegal-attempt exhaustion, automatic record persistence and a two-game round-robin tournament all completed end to end. No production API key was used.

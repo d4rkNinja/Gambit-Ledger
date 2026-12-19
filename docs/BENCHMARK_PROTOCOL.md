@@ -7,22 +7,22 @@ This document describes exactly what Gambit Ledger sends to each agent, what it 
 | Constant | Value | Where |
 | --- | --- | --- |
 | `PROTOCOL_VERSION` | `1.0.0` | `src/types.ts`, stored in every record |
-| `PROMPT_VERSION` | `gambit-chess-agent-v1` | `src/types.ts`, stored in every record |
+| `PROMPT_VERSION` | `gambit-chess-agent-v3` | `src/types.ts`, stored in every record |
 | `BENCHMARK_FORMAT_VERSION` | `1` | JSON export envelope (`format: "gambit-ledger-benchmark"`) |
 
 ## Principles
 
 1. **No chess assistance.** There is no engine, search, opening book, tablebase, hint or auto-correction. `chess.js` is used only to validate legality and apply the agent's own move.
 2. **Agents are independent.** Each color is a separate agent conversation with its own configuration. Nothing from one agent's prompt or reasoning is shown to the other.
-3. **Symmetry of information, not necessarily of configuration.** White and Black receive the same prompt template and the same complete game data. They may run different models, reasoning effort, temperature, timeouts or attempt budgets if the operator configures them that way.
-4. **Full information every turn.** No sliding window: the whole state history and the whole move history are re-sent each turn.
+3. **Symmetry of information, not necessarily of configuration.** White and Black receive the same prompt template and the same current-position data. They may run different models, reasoning effort, temperature, timeouts or attempt budgets if the operator configures them that way.
+4. **Current position only every turn.** Each turn sends only the position the agent must move from. Earlier positions and the move history are not re-sent, so the prompt does not grow with the game. The full history is still recorded in every record for audit and draw detection.
 5. **No hidden reasoning is claimed.** Only exposed text, tool arguments and validation responses are recorded.
 
 ## Turn lifecycle
 
 For each turn (`ChessSession.turn` determines the color):
 
-1. Build `AgentTurnContext`: `gameId`, `turnId`, `assignedColor`, `currentState`, `stateHistory`, `moveHistory`.
+1. Build `AgentTurnContext`: `gameId`, `turnId`, `assignedColor`, `currentState`, and the audit-only `stateHistory` and `moveHistory` (recorded, never sent in prompts).
 2. Build the **system prompt** once for the turn (`buildSystemPrompt`) and the **turn prompt** (`buildTurnPrompt`).
 3. Create a `TurnRecord` (`status: "pending"`) and emit a snapshot.
 4. For `attemptNumber = 1 … maxIllegalAttempts`:
@@ -51,10 +51,16 @@ The system prompt contains, in order:
 - Movement and special-rule explanations (castling, en passant, promotion, check, checkmate, stalemate).
 - Strategic checklist and conventional material values.
 - Execution rules: exactly one tool, no legal move lists, hints, external analysis or engine assistance; on rejection the board is unchanged; do not repeat a rejected move; exactly one successful move per turn; no further moves after success.
-- Current position as a `ChessState` JSON block, a human-readable board, castling rights, en passant target, half-move and full-move counters, check status and FEN.
-- The complete `stateHistory` as JSON and the complete accepted SAN `moveHistory`.
 
-The turn prompt is short: it names the color and ply, requires one `make_chess_move` call, and forbids returning a move list or asking for help. After a rejection it adds the attempted arguments, the validation response and an instruction to re-evaluate without repeating that move.
+It contains no board position or move history, so it is identical for every turn of the same color.
+
+The turn prompt contains:
+
+- The **current position only**: the human-readable board, current FEN, side to move, castling rights, en passant target, half-move and full-move counters, and check status.
+- The request: assigned color, ply, per-run signature, a requirement to call `make_chess_move` exactly once, an invitation to vary the opening on ply 0, and a context note when the configured context window cannot fit the prompt plus the reply budget.
+- After a rejection: the attempted tool arguments, the validation response, and an instruction to re-evaluate without repeating that move.
+
+Earlier positions and the accepted SAN move history are never re-sent; they remain in the recorded `AgentTurnContext` and `BenchmarkRecord` for audit and draw detection.
 
 ## Tool contract
 

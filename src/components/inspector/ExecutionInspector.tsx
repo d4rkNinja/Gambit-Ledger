@@ -50,6 +50,21 @@ function totalRetries(turn: TurnRecord): number {
   return turn.attempts.reduce((sum, attempt) => sum + (retryInfo(attempt).retryCount ?? 0), 0);
 }
 
+/**
+ * Cache telemetry wording: a SENT hint is not a HIT. Only the provider-
+ * reported cached-token count proves reuse; missing usage stays "not reported".
+ */
+function cacheSummary(attempt: TurnAttempt): { text: string; reported: boolean } {
+  const cached = attempt.usage.cachedInputTokens;
+  const input = attempt.usage.inputTokens;
+  const hint = attempt.cacheHint;
+  const hintText = hint?.sent ? `hint sent (${hint.kind})` : 'no explicit hint';
+  const hitText = cached == null ? 'cache hit not reported' : `cached ${formatNumber(cached)}`;
+  const uncachedText =
+    input != null && cached != null ? ` · uncached ${formatNumber(Math.max(0, input - cached))}` : '';
+  return { text: `${hintText} · ${hitText}${uncachedText}`, reported: cached != null };
+}
+
 function TurnListItem({
   turn,
   selected,
@@ -191,6 +206,13 @@ export function ExecutionInspector() {
                             </span>
                           </div>
                         ) : null}
+                        <div className="flex items-center gap-1.5 font-mono text-micro text-muted-foreground">
+                          <span className="micro-label">Cache</span>
+                          <span>{cacheSummary(attempt).text}</span>
+                          {cacheSummary(attempt).reported ? null : (
+                            <Badge variant="outline">not reported</Badge>
+                          )}
+                        </div>
                         <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
                           <JsonBlock label="Tool call arguments" value={attempt.rawArguments ?? 'No tool call observed'} />
                           <JsonBlock label="Validation response" value={attempt.response ?? 'No validation response'} />
@@ -259,7 +281,7 @@ export function ExecutionInspector() {
                     />
                   ))}
                   <p className="text-micro leading-relaxed text-muted-foreground">
-                    Prompts are recorded verbatim and are not truncated. A context-window failure is reported as a benchmark failure rather than silently shortening history.
+                    Prompts are recorded verbatim and are not truncated. A context-window failure is reported as a benchmark failure rather than silently truncating the prompt.
                   </p>
                 </TabsContent>
 

@@ -1,4 +1,4 @@
-import { CONTEXT_RESERVE_FRACTION, resolveRetryOptions } from '@/lib/agents';
+import { MAX_OUTPUT_TOKENS_LIMIT, resolveRetryOptions } from '@/lib/agents';
 import { ChessSession, humanReadableBoard, parseFen } from '@/lib/chess';
 import { addUsage, computeAgentMetrics, EMPTY_USAGE, normalizeUsage } from '@/lib/metrics';
 import { buildSystemPrompt, buildTurnPrompt, moveFeedback } from '@/lib/prompt';
@@ -14,7 +14,6 @@ import {
   type AgentMetrics,
   type AgentTurnContext,
   type BenchmarkOutcome,
-  type ChessState,
   type BenchmarkRecord,
   type BenchmarkSnapshot,
   type EngineConfig,
@@ -100,29 +99,22 @@ export function estimateTokens(text: string): number {
 }
 
 /**
- * Fit the position history into an agent's context window. Returns the
- * full history when no window is configured or everything fits; otherwise
- * keeps the most recent positions (always including the current one,
- * last) within 85% of the window, reserving the rest for instructions,
- * the turn prompt, and the model's reply.
+ * Explain a context-window overflow instead of silently changing the game.
+ * The prompt is never truncated: when the window cannot fit the rendered
+ * prompt plus the reply budget, the caller surfaces this warning and still
+ * sends the prompt unchanged. SubQ's window counts input AND output, hence
+ * maxOutput.
  */
-export function fitStateHistory(
-  stateHistory: ChessState[],
+export function contextBudgetWarning(
+  promptText: string,
   contextWindowTokens: number | null | undefined,
-): { stateHistory: ChessState[]; trimmedCount: number } {
-  if (stateHistory.length <= 1 || contextWindowTokens == null || contextWindowTokens <= 0) {
-    return { stateHistory, trimmedCount: 0 };
-  }
-  const budget = Math.floor(contextWindowTokens * (1 - CONTEXT_RESERVE_FRACTION));
-  const sizes = stateHistory.map((state) => estimateTokens(JSON.stringify(state)));
-  let total = sizes.reduce((sum, size) => sum + size, 0);
-  if (total <= budget) return { stateHistory, trimmedCount: 0 };
-  let start = 0;
-  while (start < stateHistory.length - 1 && total > budget) {
-    total -= sizes[start];
-    start += 1;
-  }
-  return { stateHistory: stateHistory.slice(start), trimmedCount: start };
+  maxOutputTokens: number,
+): string | null {
+  if (contextWindowTokens == null || contextWindowTokens <= 0) return null;
+  const estimated = estimateTokens(promptText);
+  const budget = contextWindowTokens - Math.max(0, maxOutputTokens);
+  if (estimated <= budget) return null;
+  return `the prompt (~${estimated} tokens) plus max output (${maxOutputTokens}) exceeds the configured ${contextWindowTokens}-token context window. The prompt is still sent unchanged; the provider may reject this request.`;
 }
 
 function settleWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -381,31 +373,30 @@ export class BenchmarkEngine {
   private async playTurn(): Promise<void> {
     const color = this.session.turn;
     const config = this.config.agents[color];
+    // Per-turn copy: an output-length truncation raises the cap on retry
+    // without mutating the configured agent for the rest of the game.
+    let attemptConfig = config;
     const turnId = uid('turn');
-    const fitted = fitStateHistory(this.session.stateHistory, config.contextWindowTokens);
     const context: AgentTurnContext = {
       gameId: this.config.benchmarkId,
       turnId,
       runSignature: this.runSignature,
       assignedColor: color,
       currentState: this.session.state,
-      stateHistory: [...fitted.stateHistory],
+      stateHistory: [...this.session.stateHistory],
       moveHistory: [...this.session.moveHistory],
-      historyTrimmed: fitted.trimmedCount > 0,
-      trimmedPositionCount: fitted.trimmedCount,
+      contextWarning: null,
     };
-    if (fitted.trimmedCount > 0) {
-      this.addLog(
-        color,
-        'system',
-        'Context window fitting',
-        `History trimmed by ${fitted.trimmedCount} position(s) to fit the ${config.contextWindowTokens?.toLocaleString()} token window (est. ~${estimateTokens(JSON.stringify(fitted.stateHistory))} tokens kept).`,
-        null,
-        null,
-        turnId,
-      );
+    const systemPrompt = buildSystemPrompt(color);
+    const contextWarning = contextBudgetWarning(
+      `${systemPrompt}\n\n${buildTurnPrompt(color, context)}`,
+      config.contextWindowTokens,
+      config.maxOutputTokens,
+    );
+    context.contextWarning = contextWarning;
+    if (contextWarning) {
+      this.addLog(color, 'system', 'Context window warning', contextWarning, null, null, turnId);
     }
-    const systemPrompt = buildSystemPrompt(color, context);
     const turn: TurnRecord = {
       id: turnId,
       benchmarkId: this.config.benchmarkId,
@@ -460,7 +451,7 @@ export class BenchmarkEngine {
       };
       turn.attempts.push(attempt);
       turn.turnPrompt = turnPrompt;
-      this.addLog(color, 'request', `${color === 'white' ? 'White' : 'Black'} request`, `${config.model} · attempt ${attemptNumber}/${config.maxIllegalAttempts}`, null, null, turnId, attemptNumber);
+      this.addLog(color, 'request', `${color === 'white' ? 'White' : 'Black'} request`, `${attemptConfig.model} · attempt ${attemptNumber}/${config.maxIllegalAttempts}`, null, null, turnId, attemptNumber);
       this.emit();
 
       const attemptController = new AbortController();
@@ -480,7 +471,7 @@ export class BenchmarkEngine {
       const request: AgentExecutionRequest = {
         turnId,
         color,
-        config,
+        config: attemptConfig,
         systemPrompt,
         turnPrompt,
         context,
@@ -505,7 +496,7 @@ export class BenchmarkEngine {
       };
 
       this.turnInFlight = true;
-      const executor = this.executorFactory(config);
+      const executor = this.executorFactory(attemptConfig);
       const execution = executor.execute(request).catch(
         (error: unknown): AgentExecutionResult => ({
           modelText: [],
@@ -549,6 +540,7 @@ export class BenchmarkEngine {
       attempt.finishedAt = now();
       attempt.durationMs = result.durationMs || attempt.finishedAt - attempt.startedAt;
       attempt.modelText = result.modelText;
+      attempt.cacheHint = result.cacheHint ?? null;
       attempt.usage = normalizeUsage(result.usage);
       attempt.toolCallCount = Math.max(attempt.toolCallCount, result.observedToolCalls.length);
       turn.usage = addUsage(turn.usage, attempt.usage);
@@ -662,6 +654,39 @@ export class BenchmarkEngine {
         if (verdict === 'retry') continue;
         return;
       }
+      if (failure === 'output-truncated') {
+        const detail =
+          attempt.error ?? 'The model exhausted its output token budget before producing a move.';
+        const nextMaxOutputTokens = Math.min(
+          MAX_OUTPUT_TOKENS_LIMIT,
+          attemptConfig.maxOutputTokens * 2,
+        );
+        // Reasoning tokens count against the output budget, so a retry at the
+        // same cap truncates again. Grow the budget on every retry instead.
+        if (retryOptions.retryOnApiError && nextMaxOutputTokens > attemptConfig.maxOutputTokens) {
+          turn.error = detail;
+          this.addLog(
+            color,
+            'error',
+            `Attempt ${attemptNumber} failed`,
+            `${detail} Retrying (${attemptNumber}/${config.maxIllegalAttempts}) with max output raised from ${attemptConfig.maxOutputTokens} to ${nextMaxOutputTokens} tokens.`,
+            attempt.durationMs,
+            attempt.usage.totalTokens,
+            turnId,
+            attemptNumber,
+          );
+          attemptConfig = { ...attemptConfig, maxOutputTokens: nextMaxOutputTokens };
+          feedback = moveFeedback(attemptNumber, attempt.parsedArguments, {
+            valid: false,
+            message: `${detail} Keep reasoning brief and call make_chess_move as soon as the move is clear.`,
+          });
+          this.emit();
+          continue;
+        }
+        this.failTurn(turn, 'output-truncated', detail);
+        this.finalize(this.forfeit(color, 'api-failure', detail));
+        return;
+      }
       if (failure === 'context-overflow') {
         this.failTurn(turn, 'context-overflow', attempt.error ?? 'The model context window was exhausted.');
         this.finalize(
@@ -708,7 +733,10 @@ export class BenchmarkEngine {
           ? 'model-timeout'
           : lastFailure === 'context-overflow'
             ? 'context-window-exhausted'
-            : lastFailure === 'api-error' || lastFailure === 'network' || lastFailure === 'max-turns'
+            : lastFailure === 'api-error' ||
+                lastFailure === 'network' ||
+                lastFailure === 'max-turns' ||
+                lastFailure === 'output-truncated'
               ? 'api-failure'
               : 'illegal-attempt-limit';
     this.failTurn(turn, lastFailure ?? 'unknown', 'Maximum attempts exhausted.');

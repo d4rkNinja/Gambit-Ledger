@@ -1,5 +1,5 @@
 export const PROTOCOL_VERSION = '1.0.0';
-export const PROMPT_VERSION = 'gambit-chess-agent-v2';
+export const PROMPT_VERSION = 'gambit-chess-agent-v3';
 export const BENCHMARK_FORMAT_VERSION = 1;
 
 export type AgentColor = 'white' | 'black';
@@ -29,6 +29,7 @@ export type AttemptFailureKind =
   | 'missing-tool-call'
   | 'timeout'
   | 'max-turns'
+  | 'output-truncated'
   | 'api-error'
   | 'network'
   | 'context-overflow'
@@ -75,8 +76,12 @@ export interface AgentConfig {
   requestTimeoutMs: number;
   maxIllegalAttempts: number;
   temperature: number | null;
-  /** Model context window in tokens; blank/null = unknown (no fitting). */
+  /** Model context window in tokens; blank/null = unknown. Only used to warn. */
   contextWindowTokens?: number | null;
+  /** Explicit provider preset; 'auto' trusts exact known hostnames only. */
+  providerPreset?: 'auto' | 'subq' | 'openai' | 'custom';
+  /** 'auto' (default) sends documented cache hints; 'off' omits explicit hints. */
+  cacheMode?: 'auto' | 'hint' | 'off';
   maxRequestRetries?: number;
   retryBackoffMs?: number;
   /** Retry the turn (fresh attempt) after an api-error/network failure. Default on. */
@@ -101,6 +106,8 @@ export interface AgentSnapshot {
   maxIllegalAttempts: number;
   temperature: number | null;
   contextWindowTokens?: number | null;
+  providerPreset?: 'auto' | 'subq' | 'openai' | 'custom';
+  cacheMode?: 'auto' | 'hint' | 'off';
   maxRequestRetries?: number;
   retryBackoffMs?: number;
   retryOnApiError?: boolean;
@@ -162,18 +169,16 @@ export interface AgentTurnContext {
   runSignature: string;
   assignedColor: AgentColor;
   currentState: ChessState;
-  /**
-   * Positions handed to the model. Identical to the full game history
-   * unless the agent's context window is too small to hold it, in which
-   * case the engine trims the oldest positions (keeping the current one
-   * last) so the prompt fits the window.
-   */
+  /** Full accepted-position history kept for the audit record; never re-sent in prompts. */
   stateHistory: ChessState[];
+  /** Full accepted SAN move history kept for the audit record; never re-sent in prompts. */
   moveHistory: string[];
-  /** True when stateHistory was trimmed to fit the context window. */
-  historyTrimmed?: boolean;
-  /** Positions omitted from stateHistory by trimming (0 when untrimmed). */
-  trimmedPositionCount?: number;
+  /**
+   * Set when the configured context window cannot fit the rendered prompt
+   * plus the reply budget: surfaced in the turn prompt and the log. The
+   * prompt is still sent unchanged - it is never truncated or summarised.
+   */
+  contextWarning?: string | null;
 }
 
 export interface MoveToolInput {
@@ -290,6 +295,8 @@ export interface TurnAttempt {
   retryCount?: number;
   /** Wait before each retry, in ms, in order. */
   retryDelaysMs?: number[];
+  /** Explicit cache hint state for this attempt (sent or not, and which). */
+  cacheHint?: { sent: boolean; kind: string } | null;
 }
 
 export interface TurnRecord {
@@ -478,6 +485,8 @@ export interface AgentExecutionResult {
   durationMs: number;
   observedToolCalls: ObservedToolCall[];
   error: AgentExecutionError | null;
+  /** Whether an explicit provider cache hint was sent on the outbound request. */
+  cacheHint?: { sent: boolean; kind: string } | null;
 }
 
 export interface AgentExecutor {

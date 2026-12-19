@@ -14,7 +14,15 @@ import {
   modelRejectsTemperature,
 } from '@/lib/agents';
 import { addUsage, EMPTY_USAGE } from '@/lib/metrics';
+import {
+  cacheHintHeaders,
+  cacheKeyFor,
+  isUnsupportedHintError,
+  readCachedInputTokens,
+  resolveProvider,
+} from '@/lib/providers';
 import { redactSecrets } from '@/lib/utils';
+import { PROMPT_VERSION } from '@/types';
 import type {
   AgentConfig,
   AgentExecutionError,
@@ -128,12 +136,7 @@ function usageFromSdk(
       : rawUsage?.output_tokens_details && typeof rawUsage.output_tokens_details === 'object'
         ? (rawUsage.output_tokens_details as Record<string, unknown>)
         : null;
-  const inputDetails =
-    rawUsage?.prompt_tokens_details && typeof rawUsage.prompt_tokens_details === 'object'
-      ? (rawUsage.prompt_tokens_details as Record<string, unknown>)
-      : rawUsage?.input_tokens_details && typeof rawUsage.input_tokens_details === 'object'
-        ? (rawUsage.input_tokens_details as Record<string, unknown>)
-        : null;
+
   const requests = typeof usage.requests === 'number' && usage.requests > 0 ? usage.requests : rawUsage ? 1 : null;
   if (requests == null && input == null && output == null) return { ...EMPTY_USAGE };
   return {
@@ -144,8 +147,10 @@ function usageFromSdk(
     reasoningTokens:
       numberField(reasoningDetails, ['reasoning_tokens']) ??
       (reasoningFromDetails != null && reasoningFromDetails > 0 ? reasoningFromDetails : null),
+    // Chat Completions reports prompt_tokens_details.cached_tokens; a documented
+    // zero is a real zero, while an absent field stays null (unknown, not 0).
     cachedInputTokens:
-      numberField(inputDetails, ['cached_tokens', 'cache_read_input_tokens']) ??
+      readCachedInputTokens(rawUsage) ??
       (cachedFromDetails != null && cachedFromDetails > 0 ? cachedFromDetails : null),
     totalTokens: total,
     requests,
@@ -209,6 +214,8 @@ export function resolveMaxRequestRetries(configured: number | undefined): number
 export function isRetryableExecutionError(error: ClassifiableError): boolean {
   if (error.kind === 'network') return true;
   // 'api' accepted as an alias for the classifier's 'api-error' kind.
+  // 'output-truncated' is deliberately not retryable here: the engine retries
+  // it with a larger max output budget instead of re-sending the same request.
   if (error.kind !== 'api-error' && error.kind !== 'api') return false;
   return error.status != null && RETRYABLE_STATUSES.has(error.status);
 }
@@ -319,6 +326,17 @@ function classifyError(error: unknown, signal: AbortSignal, secrets: string[] = 
       status: null,
     };
   }
+  if (/finish_reason\s*=\s*['"]?length/i.test(message) && /no assistant text|produced no assistant/i.test(message)) {
+    // The model spent its entire output budget (reasoning tokens included)
+    // without emitting text or a tool call. Re-sending the same request at the
+    // same cap cannot help; the engine retries with a larger budget instead.
+    return {
+      kind: 'output-truncated',
+      message:
+        'The model exhausted its output token budget (finish_reason=length) before producing any text or a move. Raise max output tokens or lower reasoning effort.',
+      status: null,
+    };
+  }
   if (/context_length_exceeded|maximum context length|context window|too many tokens/i.test(message)) {
     return {
       kind: 'context-overflow',
@@ -374,7 +392,35 @@ function finalOutputString(value: unknown): string | null {
   }
 }
 
+export interface ExecutorDeps {
+  /** Injectable in tests to inspect what the SDK actually sends. */
+  fetch?: typeof fetch;
+}
+
+// Remembered per connection+model for this session after a provider rejects
+// the optional cache hint. Never shared across different configurations.
+const hintFallbackScopes = new Set<string>();
+
+function hintScope(baseUrl: string, model: string): string {
+  return normalizeBaseUrl(baseUrl) + '|' + model.trim();
+}
+
+/** Test hook: forget session-level hint fallbacks. */
+export function resetHintFallbacks(): void {
+  hintFallbackScopes.clear();
+}
+
+export function hasHintFallback(baseUrl: string, model: string): boolean {
+  return hintFallbackScopes.has(hintScope(baseUrl, model));
+}
+
 export class OpenAIAgentExecutor implements AgentExecutor {
+  private readonly deps: ExecutorDeps;
+
+  constructor(deps: ExecutorDeps = {}) {
+    this.deps = deps;
+  }
+
   async execute(request: AgentExecutionRequest): Promise<AgentExecutionResult> {
     const startedAt = performance.now();
     const observedToolCalls: ObservedToolCall[] = [];
@@ -402,15 +448,24 @@ export class OpenAIAgentExecutor implements AgentExecutor {
       };
     }
 
-    const client = new OpenAI({
-      apiKey: config.apiKey,
-      baseURL: normalizeBaseUrl(config.baseUrl),
-      dangerouslyAllowBrowser: true,
-      maxRetries: 0,
-      // The engine owns cancellation and fires first, so timeout reasons stay unambiguous.
-      timeout: config.requestTimeoutMs + 5_000,
+    // Per-side provider capabilities: resolved independently for White and Black.
+    const adapter = resolveProvider({
+      baseUrl: config.baseUrl,
+      preset: config.providerPreset,
+      cacheMode: config.cacheMode,
     });
-    const model = new OpenAIChatCompletionsModel(client, config.model);
+    // One stable key per game, side, prompt protocol and provider/model scope.
+    const cacheKey = cacheKeyFor({
+      benchmarkId: request.context.gameId,
+      color: request.color,
+      baseUrl: config.baseUrl,
+      model: config.model,
+      promptVersion: PROMPT_VERSION,
+    });
+    const scope = hintScope(config.baseUrl, config.model);
+    let hintEnabled = adapter.cacheHint !== 'none' && !hintFallbackScopes.has(scope);
+    let hintFallbackUsed = false;
+    let cacheHintSent = false;
 
     const moveTool = tool({
       name: 'make_chess_move',
@@ -440,14 +495,32 @@ export class OpenAIAgentExecutor implements AgentExecutor {
       modelSettings.reasoning = { effort: config.reasoningEffort };
     }
 
-    const agent = new Agent({
-      name: `${request.color === 'white' ? 'White' : 'Black'} chess agent`,
-      instructions: request.systemPrompt,
-      model,
-      tools: [moveTool],
-      toolUseBehavior: { stopAtToolNames: ['make_chess_move'] },
-      modelSettings,
-    });
+    // Built lazily so a rejected cache hint can be dropped and the request
+    // rebuilt once without it (same conversation, same tools).
+    const buildAgent = () => {
+      const hintHeaders = hintEnabled ? cacheHintHeaders(adapter, cacheKey) : {};
+      cacheHintSent = Object.keys(hintHeaders).length > 0;
+      const client = new OpenAI({
+        apiKey: config.apiKey,
+        baseURL: normalizeBaseUrl(config.baseUrl),
+        dangerouslyAllowBrowser: true,
+        maxRetries: 0,
+        // The engine owns cancellation and fires first, so timeout reasons stay unambiguous.
+        timeout: config.requestTimeoutMs + 5_000,
+        ...(Object.keys(hintHeaders).length ? { defaultHeaders: hintHeaders } : {}),
+        ...(this.deps.fetch ? { fetch: this.deps.fetch } : {}),
+      });
+      const model = new OpenAIChatCompletionsModel(client, config.model);
+      return new Agent({
+        name: `${request.color === 'white' ? 'White' : 'Black'} chess agent`,
+        instructions: request.systemPrompt,
+        model,
+        tools: [moveTool],
+        toolUseBehavior: { stopAtToolNames: ['make_chess_move'] },
+        modelSettings,
+      });
+    };
+    let agent = buildAgent();
 
     // Retry loop: transient provider failures (rate limits, 5xx, network blips) re-send the
     // SAME conversation. Only safe before any tool call ran - once the tool handler executed,
@@ -457,7 +530,8 @@ export class OpenAIAgentExecutor implements AgentExecutor {
     let aggregatedUsage: TokenUsage = { ...EMPTY_USAGE };
     let lastModelText: string[] = [];
 
-    for (let retryNumber = 0; ; retryNumber += 1) {
+    let retryNumber = 0;
+    for (;;) {
       try {
         const result = await run(agent, request.turnPrompt, {
           maxTurns: AGENT_MAX_TURNS,
@@ -490,9 +564,20 @@ export class OpenAIAgentExecutor implements AgentExecutor {
           durationMs,
           observedToolCalls,
           error,
+          cacheHint: { sent: cacheHintSent, kind: adapter.cacheHint },
         };
       } catch (caught) {
         const classified = classifyError(caught, request.signal, [config.apiKey]);
+        // A provider that explicitly rejects the optional cache hint gets ONE
+        // retry without it; the fallback is remembered for this connection+model.
+        // Auth, quota, timeout and network failures never take this path.
+        if (hintEnabled && !hintFallbackUsed && isUnsupportedHintError(classified)) {
+          hintFallbackUsed = true;
+          hintEnabled = false;
+          hintFallbackScopes.add(scope);
+          agent = buildAgent();
+          continue;
+        }
         const mayRetry =
           retryNumber < maxRetries &&
           toolHandlerInvocations === 0 &&
@@ -506,6 +591,7 @@ export class OpenAIAgentExecutor implements AgentExecutor {
             durationMs: performance.now() - startedAt,
             observedToolCalls,
             error: classified,
+            cacheHint: { sent: cacheHintSent, kind: adapter.cacheHint },
           };
         }
         const headers = errorHeadersOf(caught);
@@ -521,6 +607,7 @@ export class OpenAIAgentExecutor implements AgentExecutor {
           status: classified.status ?? null,
           message: classified.message,
         });
+        retryNumber += 1;
         const waited = await waitForRetry(delayMs, request.signal);
         if (waited === 'aborted') {
           return {
@@ -530,6 +617,7 @@ export class OpenAIAgentExecutor implements AgentExecutor {
             durationMs: performance.now() - startedAt,
             observedToolCalls,
             error: classifyError(caught, request.signal, [config.apiKey]),
+            cacheHint: { sent: cacheHintSent, kind: adapter.cacheHint },
           };
         }
       }

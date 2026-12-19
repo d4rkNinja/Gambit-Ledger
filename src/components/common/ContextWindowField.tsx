@@ -68,8 +68,8 @@ export function ContextWindowField({
       ) : null}
       <p className="text-micro leading-snug text-muted-foreground">
         {value != null
-          ? `${formatTokenCount(value)} tokens. Long games trim the oldest positions to fit.`
-          : 'Models like savant offer up to 4M. Blank sends the full history.'}
+          ? `${formatTokenCount(value)} tokens. Warns when the prompt plus max output cannot fit.`
+          : 'Models like savant offer up to 4M. Blank skips the prompt-budget warning.'}
       </p>
     </div>
   );

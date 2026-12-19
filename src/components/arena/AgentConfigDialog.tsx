@@ -14,6 +14,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { CacheOptionsField } from '@/components/common/CacheOptionsField';
 import { ContextWindowField } from '@/components/common/ContextWindowField';
 import { RetryOptionsField } from '@/components/common/RetryOptionsField';
 import {
@@ -332,6 +333,8 @@ export function AgentConfigDialog({
               </div>
 
               <RetryOptionsField idPrefix={prefix} value={draft} onChange={patch} />
+
+              <CacheOptionsField idPrefix={prefix} value={draft} onChange={patch} />
             </div>
 
             <div className="flex items-center gap-2">
